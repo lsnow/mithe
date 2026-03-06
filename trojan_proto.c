@@ -1,0 +1,127 @@
+#include "trojan.h"
+#include <string.h>
+#include <arpa/inet.h>
+
+#define CRLF "\r\n"
+
+int trojan_parse_header(const uint8_t *data,
+                        size_t len,
+                        const char *password,
+                        char *addr, uint16_t *port,
+                        size_t *consumed)
+{
+    char expected_hash[57];
+    sha224_hash((const uint8_t *)password, strlen(password), expected_hash);
+
+    if (len < 56 + 2)
+        return -1;
+
+    char received_hash[57];
+    memcpy(received_hash, data, 56);
+    received_hash[56] = '\0';
+
+    if (strcmp(received_hash, expected_hash) != 0)
+        return -1;
+
+    size_t pos = 56;
+    if (data[pos] != '\r' || data[pos + 1] != '\n')
+        return -1;
+
+    pos += 2;
+
+    if (len < pos + 5)
+        return -1;
+
+    uint8_t cmd = data[pos];
+    pos++;
+
+    if (cmd != 0x01 && cmd != 0x03)
+        return -1;
+
+    uint8_t atyp = data[pos];
+    pos++;
+
+    size_t addr_len = 0;
+    switch (atyp) {
+        case 0x01: // IPv4
+            if (len < pos + 4 + 2)
+                return -1;
+            snprintf(addr, 256, "%d.%d.%d.%d", data[pos], data[pos+1], data[pos+2], data[pos+3]);
+            pos += 4;
+            break;
+
+        case 0x03: // Domain
+            addr_len = data[pos];
+            pos++;
+            if (len < pos + addr_len + 2)
+                return -1;
+            memcpy(addr, data + pos, addr_len);
+            addr[addr_len] = '\0';
+            pos += addr_len;
+            break;
+
+        case 0x04: // IPv6
+            if (len < pos + 16 + 2)
+                return -1;
+            snprintf(addr, 256, "%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x",
+                     data[pos], data[pos+1], data[pos+2], data[pos+3],
+                     data[pos+4], data[pos+5], data[pos+6], data[pos+7],
+                     data[pos+8], data[pos+9], data[pos+10], data[pos+11],
+                     data[pos+12], data[pos+13], data[pos+14], data[pos+15]);
+            pos += 16;
+            break;
+
+        default:
+            return -1;
+    }
+
+    *port = ntohs(*(uint16_t *)(data + pos));
+    pos += 2;
+
+    if (len < pos + 2)
+        return -1;
+
+    if (data[pos] != '\r' || data[pos + 1] != '\n')
+        return -1;
+
+    pos += 2;
+
+    *consumed = pos;
+    return 0;
+}
+
+int trojan_build_header(uint8_t *buf, const char *password, const char *addr, uint16_t port)
+{
+    char hash[57];
+    sha224_hash((const uint8_t *)password, strlen(password), hash);
+
+    size_t pos = 0;
+    memcpy(buf + pos, hash, 56);
+    pos += 56;
+    buf[pos++] = '\r';
+    buf[pos++] = '\n';
+
+    buf[pos++] = 0x01; // CONNECT
+
+    struct in_addr in;
+    if (inet_pton(AF_INET, addr, &in) == 1) {
+        buf[pos++] = 0x01; // IPv4
+        memcpy(buf + pos, &in.s_addr, 4);
+        pos += 4;
+    } else {
+        size_t addr_len = strlen(addr);
+        buf[pos++] = 0x03; // Domain
+        buf[pos++] = (uint8_t)addr_len;
+        memcpy(buf + pos, addr, addr_len);
+        pos += addr_len;
+    }
+
+    uint16_t port_be = htons(port);
+    memcpy(buf + pos, &port_be, 2);
+    pos += 2;
+
+    buf[pos++] = '\r';
+    buf[pos++] = '\n';
+
+    return pos;
+}
