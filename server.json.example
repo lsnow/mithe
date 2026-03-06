@@ -23,7 +23,9 @@
         "session_timeout": 600,
         "plain_http_response": "",
         "curves": "",
-        "dhparam": ""
+        "dhparam": "",
+        "partial_write": true,
+        "accept_moving_write_buffer": true
     },
     "tcp": {
         "prefer_ipv4": false,

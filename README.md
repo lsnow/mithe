@@ -64,7 +64,9 @@ sudo make install
         "verify": true,
         "verify_hostname": true,
         "cert": "",
-        "sni": ""
+        "sni": "",
+        "partial_write": true,
+        "accept_moving_write_buffer": true
     },
     "tcp": {
         "no_delay": true,
@@ -86,7 +88,9 @@ sudo make install
     "log_level": 1,
     "ssl": {
         "cert": "/path/to/certificate.crt",
-        "key": "/path/to/private.key"
+        "key": "/path/to/private.key",
+        "partial_write": true,
+        "accept_moving_write_buffer": true
     },
     "tcp": {
         "no_delay": true,
@@ -94,6 +98,16 @@ sudo make install
     }
 }
 ```
+
+### SSL Optimization Options
+
+The following SSL optimization options can be configured in the `ssl` section:
+
+- **`partial_write`** (default: `true`): Enable `SSL_MODE_ENABLE_PARTIAL_WRITE` for better non-blocking I/O performance. Allows `SSL_write()` to return the actual number of bytes written instead of requiring complete writes.
+
+- **`accept_moving_write_buffer`** (default: `true`): Enable `SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER` for zero-copy optimizations. Allows retrying writes with different buffer addresses.
+
+Both options are enabled by default for optimal performance. Disable them only if you encounter compatibility issues with specific clients/servers.
 
 ## Usage
 

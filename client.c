@@ -556,7 +556,19 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx, uint32
         return;
     }
 
-    /* SSL handshake complete - check if this is UDP or TCP */
+    /* SSL handshake complete - configure SSL modes */
+    long mode = 0;
+    if (ctx->config->ssl.partial_write) {
+        mode |= SSL_MODE_ENABLE_PARTIAL_WRITE;
+    }
+    if (ctx->config->ssl.accept_moving_write_buffer) {
+        mode |= SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER;
+    }
+    if (mode != 0) {
+        SSL_set_mode(conn->ssl, mode);
+    }
+
+    /* Check if this is UDP or TCP */
     if (conn->peer && conn->peer->state == CONN_STATE_SOCKS5_UDP) {
         /* For UDP, send Trojan header for UDP ASSOCIATE */
         uint8_t header[512];

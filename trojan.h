@@ -55,6 +55,8 @@ typedef struct {
         char plain_http_response[512];
         char curves[256];
         char dhparam[512];
+        bool partial_write;              /* Enable SSL_MODE_ENABLE_PARTIAL_WRITE */
+        bool accept_moving_write_buffer; /* Enable SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER */
     } ssl;
     
     struct {

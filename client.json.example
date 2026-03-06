@@ -21,7 +21,9 @@
         ],
         "reuse_session": true,
         "session_ticket": false,
-        "curves": ""
+        "curves": "",
+        "partial_write": true,
+        "accept_moving_write_buffer": true
     },
     "tcp": {
         "no_delay": true,

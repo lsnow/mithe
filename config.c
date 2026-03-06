@@ -21,6 +21,8 @@ static void config_set_defaults(config_t *config)
     config->ssl.reuse_session = true;
     config->ssl.session_ticket = false;
     config->ssl.session_timeout = 600;
+    config->ssl.partial_write = true;               /* Enable by default for better performance */
+    config->ssl.accept_moving_write_buffer = true;  /* Enable by default for better performance */
 
     config->tcp.no_delay = true;
     config->tcp.keep_alive = true;
@@ -129,6 +131,8 @@ int config_load(const char *filename, config_t *config)
         config->ssl.reuse_session = sjson_get_bool(ssl_obj, "reuse_session", config->ssl.reuse_session);
         config->ssl.session_ticket = sjson_get_bool(ssl_obj, "session_ticket", config->ssl.session_ticket);
         config->ssl.session_timeout = sjson_get_int(ssl_obj, "session_timeout", config->ssl.session_timeout);
+        config->ssl.partial_write = sjson_get_bool(ssl_obj, "partial_write", config->ssl.partial_write);
+        config->ssl.accept_moving_write_buffer = sjson_get_bool(ssl_obj, "accept_moving_write_buffer", config->ssl.accept_moving_write_buffer);
     }
 
     sjson_node *tcp_obj = sjson_find_member(root, "tcp");
