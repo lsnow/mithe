@@ -23,6 +23,8 @@ static void config_set_defaults(config_t *config)
     config->ssl.session_timeout = 600;
     config->ssl.partial_write = true;               /* Enable by default for better performance */
     config->ssl.accept_moving_write_buffer = true;  /* Enable by default for better performance */
+    
+    config->pool_size = 3;  /* Default connection pool size, set to 1 to disable */
 
     config->tcp.no_delay = true;
     config->tcp.keep_alive = true;
@@ -97,6 +99,11 @@ int config_load(const char *filename, config_t *config)
     config->target_port = (uint16_t)sjson_get_int(root, "target_port", config->target_port);
 
     config->log_level = sjson_get_int(root, "log_level", config->log_level);
+
+    /* Connection pool config: pool_size > 1 enables connection pool */
+    config->pool_size = sjson_get_int(root, "pool_size", config->pool_size);
+    if (config->pool_size < 1) config->pool_size = 1;
+    if (config->pool_size > MAX_POOL_SIZE) config->pool_size = MAX_POOL_SIZE;
 
     sjson_node *password_array = sjson_find_member(root, "password");
     if (password_array && password_array->tag == SJSON_ARRAY) {

@@ -14,6 +14,10 @@
 #define UDP_BUFFER_SIZE 65535
 #define UDP_TIMEOUT 60
 
+/* Simple connection pool */
+#define MAX_POOL_SIZE 3
+#define MIXING_WINDOW_US 50000  /* 50ms mixing window */
+
 typedef enum {
     LOG_ALL = 0,
     LOG_INFO = 1,
@@ -39,6 +43,9 @@ typedef struct {
     char password[256];
     log_level_t log_level;
     
+    /* Connection pool config: enabled when pool_size > 1 */
+    int pool_size;  /* Default: 3, set to 1 to disable pool */
+    
     struct {
         bool verify;
         bool verify_hostname;
@@ -55,8 +62,8 @@ typedef struct {
         char plain_http_response[512];
         char curves[256];
         char dhparam[512];
-        bool partial_write;              /* Enable SSL_MODE_ENABLE_PARTIAL_WRITE */
-        bool accept_moving_write_buffer; /* Enable SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER */
+        bool partial_write;
+        bool accept_moving_write_buffer;
     } ssl;
     
     struct {
@@ -164,15 +171,42 @@ typedef struct {
     bool running;
 } server_context_t;
 
-/* UDP session structure */
+/* Simple pool connection */
+typedef struct pool_conn {
+    int fd;
+    SSL *ssl;
+    bool connected;
+    time_t last_used;
+} pool_conn_t;
+
+/* Packet queue entry for out-of-order reassembly */
+typedef struct packet_entry {
+    uint32_t seq_num;
+    uint8_t *data;
+    size_t len;
+    struct packet_entry *next;
+} packet_entry_t;
+
+/* Simple session for server side */
+typedef struct simple_session {
+    uint32_t session_id;
+    int client_fd;
+    int target_fd;
+    uint32_t seq_expected;
+    packet_entry_t *packet_queue;  /* Out-of-order packets */
+    time_t created;
+    struct simple_session *next;
+} simple_session_t;
+
+/* UDP types (kept for compatibility) */
 typedef struct udp_session {
-    int client_fd;                    /* UDP socket for client side */
-    int remote_fd;                    /* UDP socket for remote side (client mode) or target (server mode) */
+    int client_fd;
+    int remote_fd;
     struct sockaddr_storage client_addr;
     socklen_t client_addr_len;
     struct sockaddr_storage remote_addr;
     socklen_t remote_addr_len;
-    SSL *ssl;                         /* For tunneling UDP over TLS (client mode) */
+    SSL *ssl;
     time_t last_activity;
     struct udp_session *next;
     struct udp_session *prev;
@@ -183,7 +217,7 @@ typedef struct {
     int session_count;
     int epoll_fd;
     config_t *config;
-    SSL_CTX *ssl_ctx;                 /* For client mode to create SSL connections */
+    SSL_CTX *ssl_ctx;
 } udp_relay_t;
 
 /* Config functions */
@@ -209,10 +243,6 @@ int socks5_build_udp_response(uint8_t *buf, const struct sockaddr *addr);
 int trojan_parse_header(const uint8_t *data, size_t len, const char *password, char *addr, uint16_t *port, size_t *consumed);
 int trojan_build_header(uint8_t *buf, const char *password, const char *addr, uint16_t port);
 
-/* UDP packet functions */
-int udp_packet_parse(const uint8_t *data, size_t len, struct sockaddr_storage *addr, uint8_t **payload, size_t *payload_len);
-int udp_packet_build(uint8_t *buf, const struct sockaddr *addr, const uint8_t *payload, size_t payload_len);
-
 /* Epoll loop functions */
 int epoll_loop_init(server_context_t *ctx);
 void epoll_loop_run(server_context_t *ctx);
@@ -225,28 +255,26 @@ int connection_set_nonblocking(int fd);
 void connection_close(connection_t *conn, server_context_t *ctx);
 int create_listening_socket(const char *addr, uint16_t port, bool reuse_port);
 
-/* Client functions */
+/* Client functions with pool */
 int client_init(server_context_t *ctx);
 void client_handle_accept(server_context_t *ctx);
 void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events);
+int client_init_pool(server_context_t *ctx);
+void client_pool_send(server_context_t *ctx, connection_t *conn, const uint8_t *data, size_t len);
+void client_pool_flush(server_context_t *ctx);
+void client_pool_cleanup(server_context_t *ctx);
 
-/* Server functions */
+/* Server functions with session */
 int server_init(server_context_t *ctx);
 void server_handle_accept(server_context_t *ctx);
 void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events);
+simple_session_t *server_find_or_create_session(uint32_t session_id, int client_fd);
+void server_cleanup_expired_sessions(void);
 
-/* Buffer I/O functions for high performance */
+/* Buffer I/O functions */
 int buffer_read_from_socket(buffer_t *buf, int fd);
 int buffer_write_to_socket(buffer_t *buf, int fd);
 int buffer_read_from_ssl(buffer_t *buf, SSL *ssl);
 int buffer_write_to_ssl(buffer_t *buf, SSL *ssl);
-
-/* UDP Relay functions */
-udp_relay_t *udp_relay_init(config_t *config, int epoll_fd, SSL_CTX *ssl_ctx);
-void udp_relay_cleanup(udp_relay_t *relay);
-int udp_relay_start_session(udp_relay_t *relay, const struct sockaddr *client_addr, socklen_t addr_len,
-                            const char *dest_addr, uint16_t dest_port, connection_t *tcp_conn);
-void udp_relay_handle_packet(udp_relay_t *relay, int fd, uint32_t events);
-void udp_relay_cleanup_expired(udp_relay_t *relay);
 
 #endif

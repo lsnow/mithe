@@ -23,16 +23,17 @@ threads_dep = dependency('threads')
 sources = files(
     'main.c',
     'client.c',
+    'client_pool.c',
     'config.c',
     'connection.c',
     'crypto.c',
     'epoll_loop.c',
     'log.c',
     'server.c',
+    'server_session.c',
     'socks5.c',
     'trojan_proto.c',
     'udp_packet.c',
-    'udp_relay.c',
 )
 
 # Include directories
