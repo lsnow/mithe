@@ -61,7 +61,11 @@ LOOPBACK_CONNECTIONS=1000 LOOPBACK_BLOCKS=1600 python3 tests/loopback.py ./troja
 The loopback test requires Python 3, Linux `/proc`, and an OpenSSL CLI supporting
 `req -addext`. It generates a temporary certificate, deliberately rejects two
 invalid TLS identities, and checks HTTP/HTTPS, byte-for-byte transfers,
-bidirectional half-close, handshake and idle timeouts, and descriptor cleanup. Meson registers the loopback test when Python and OpenSSL are available.
+bidirectional half-close, handshake and idle timeouts, and descriptor cleanup.
+It also checks `localhost` and IPv6 loopback (when available). The separate
+`test-dns` executable substitutes local test answers at link time to check
+address retries, cache expiry, and slow queries without external DNS. This
+substitution is never linked into the installed binary.
 
 ### Dependencies
 
@@ -122,17 +126,30 @@ bidirectional half-close, handshake and idle timeouts, and descriptor cleanup. M
 }
 ```
 
-### TCP timeouts
+### TCP addressing and timeouts
+
+Use a numeric IPv4 or IPv6 address for `local_addr` (for example `127.0.0.1`
+or `::1`, without brackets). Outbound TCP supports either family and hostnames.
+IP literals bypass DNS. Two worker threads use the system resolver; the epoll
+thread tries up to 16 returned addresses in order, moving to the next on TCP
+failure or timeout. TLS still authenticates the configured hostname or SNI,
+not an address returned by DNS. TLS failures do not trigger address retries.
 
 Both modes accept the following top-level options (defaults in seconds):
 
 | Option | Default | Applies to |
 | --- | ---: | --- |
-| `connect_timeout` | 10 | Outbound TCP connect, excluding DNS resolution |
+| `dns_timeout` | 5 | Total wait for resolution, including queue time |
+| `dns_cache_ttl` | 60 | Lifetime of a positive cached result (not the authoritative DNS TTL) |
+| `connect_timeout` | 10 | Per-address outbound TCP connect, excluding DNS resolution |
 | `handshake_timeout` | 10 | SOCKS5 negotiation, outgoing TLS handshake, or incoming TLS handshake plus Trojan header |
 | `idle_timeout` | 300 | TCP relay with no data read or written in either direction |
 
-Set an individual timeout to `0` to disable it. Negative values are rejected.
+Set an individual timeout or cache TTL to `0` to disable it. Negative values
+are rejected. Each process caches up to 64 names and allows at most 128 pending
+queries. Expired results are discarded; a running system `getaddrinfo()` call
+can still occupy a worker and delay process shutdown until it returns.
+
 The event loop checks deadlines every 250 ms using a monotonic clock. A TCP
 half-close drains pending bytes and ends only that direction; the reverse path
 remains available until its own EOF, a transport error, or idle expiry. UDP
@@ -195,7 +212,7 @@ This implementation follows the [Trojan Protocol](https://trojan-gfw.github.io/t
 
 ## Architecture
 
-- **epoll Loop**: Single-threaded event-driven I/O using epoll
+- **epoll Loop**: One event loop owns connections; DNS workers exchange messages over a Unix socket pair.
 - **Connection Management**: Linked list of connection structures
 - **SSL Handling**: Non-blocking SSL I/O using OpenSSL's memory BIO
 - **SOCKS5**: Built-in SOCKS5 proxy support on client side

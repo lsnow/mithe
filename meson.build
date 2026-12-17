@@ -39,7 +39,15 @@ foreach mode : ['client', 'server']
 endforeach
 python = find_program('python3', required : false)
 if python.found() and find_program('openssl', required : false).found()
-    test('TCP loopback', python, args : [files('tests/loopback.py')[0], trojan_exe])
+    loopback = files('tests/loopback.py')[0]
+    test('TCP loopback', python, args : [loopback, trojan_exe])
+    dns_test = executable('test-dns', 'tests/mock_dns.c',
+        objects : trojan_exe.extract_all_objects(recursive : true),
+        c_args : c_args,
+        link_args : ['-Wl,--wrap=getaddrinfo'],
+        dependencies : [openssl_dep, threads_dep],
+        build_by_default : false)
+    test('DNS retry, cache and timeout', python, args : [loopback, dns_test, '--dns'])
 endif
 
 # Install configuration examples

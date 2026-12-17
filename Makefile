@@ -33,10 +33,14 @@ $(OBJDIR)/%.o: %.c Makefile
 
 -include $(OBJS:.o=.d)
 
-test: $(TARGET)
+$(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
+	$(CC) $(LDFLAGS) -Wl,--wrap=getaddrinfo $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
+
+test: $(TARGET) $(OBJDIR)/test-dns
 	./$(TARGET) -t -c client.json.example
 	./$(TARGET) -t -c server.json.example
 	python3 tests/loopback.py ./$(TARGET)
+	python3 tests/loopback.py $(OBJDIR)/test-dns --dns
 
 clean:
 	rm -rf build/make-release build/make-debug build/make-release-* build/make-debug-*

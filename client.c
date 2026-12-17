@@ -13,47 +13,6 @@
 #define SOCKS5_CMD_CONNECT 0x01
 #define SOCKS5_CMD_UDP_ASSOCIATE 0x03
 
-static int start_async_connect(const char *addr, uint16_t port)
-{
-    struct hostent *host = gethostbyname(addr);
-    if (!host) {
-        return -1;
-    }
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return -1;
-    }
-
-    connection_set_nonblocking(fd);
-
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_port = htons(port);
-    memcpy(&sin.sin_addr, host->h_addr_list[0], host->h_length);
-
-    int ret = connect(fd, (struct sockaddr *)&sin, sizeof(sin));
-    if (ret < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
-    }
-
-    return fd;
-}
-
-static int check_async_connect(int fd)
-{
-    int so_error;
-    socklen_t len = sizeof(so_error);
-    
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) < 0) {
-        return -1;
-    }
-    
-    return so_error;
-}
-
 int client_init(server_context_t *ctx)
 {
     ctx->listen_fd = create_listening_socket(ctx->config->local_addr, ctx->config->local_port,
@@ -63,8 +22,6 @@ int client_init(server_context_t *ctx)
                   ctx->config->local_addr, ctx->config->local_port, strerror(errno));
         return -1;
     }
-
-    connection_set_nonblocking(ctx->listen_fd);
 
     /* Create SSL context */
     SSL_library_init();
@@ -101,15 +58,13 @@ int client_init(server_context_t *ctx)
 
 void client_handle_accept(server_context_t *ctx)
 {
-    struct sockaddr_in client_addr;
+    struct sockaddr_storage client_addr;
     socklen_t addr_len = sizeof(client_addr);
-
-    int client_fd = accept(ctx->listen_fd, (struct sockaddr *)&client_addr, &addr_len);
+    int client_fd = accept4(ctx->listen_fd, (struct sockaddr *)&client_addr, &addr_len,
+                            SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (client_fd < 0) {
         return;
     }
-
-    connection_set_nonblocking(client_fd);
 
     connection_t *conn = connection_new(client_fd, CONN_TYPE_CLIENT);
     if (!conn) {
@@ -121,8 +76,11 @@ void client_handle_accept(server_context_t *ctx)
         return;
     }
 
-    LOG_INFO("New client connection from %s:%d",
-             inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
+    char host[NI_MAXHOST], port[NI_MAXSERV];
+    if (!getnameinfo((struct sockaddr *)&client_addr, addr_len, host, sizeof(host),
+                     port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV)) {
+        LOG_INFO("New client connection from %s port %s", host, port);
+    }
 }
 
 static void handle_socks5_auth(connection_t *conn, server_context_t *ctx)
@@ -273,30 +231,14 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
     buffer_advance_read(in, consumed);
     buffer_compact(in);
 
-    /* Start async connect to remote server */
-    int remote_fd = start_async_connect(ctx->config->remote_addr, ctx->config->remote_port);
-    if (remote_fd < 0) {
-        LOG_ERROR("Failed to start async connect to remote server %s:%d: %s",
-                  ctx->config->remote_addr, ctx->config->remote_port, strerror(errno));
-        connection_close(conn, ctx);
-        return;
-    }
-
-    connection_t *remote = connection_new(remote_fd, CONN_TYPE_CLIENT);
+    connection_t *remote = connection_new(-1, CONN_TYPE_CLIENT);
     if (!remote) {
-        close(remote_fd);
-        connection_close(conn, ctx);
-        return;
-    }
-    if (setup_tls(remote, ctx) < 0) {
-        connection_free(remote);
         connection_close(conn, ctx);
         return;
     }
     remote->peer = conn;
     conn->peer = remote;
-    remote->state = CONN_STATE_CONNECTING;
-    connection_register(ctx, remote, EPOLLIN | EPOLLOUT | EPOLLET);
+    dial_start(ctx, remote, ctx->config->remote_addr, ctx->config->remote_port);
 }
 
 static void handle_udp_data(connection_t *conn, server_context_t *ctx)
@@ -503,10 +445,7 @@ static void handle_udp_proxying(connection_t *conn, server_context_t *ctx, uint3
 static void handle_connecting(connection_t *conn, server_context_t *ctx, uint32_t events)
 {
     if (events & EPOLLOUT) {
-        int err = check_async_connect(conn->fd);
-        if (err != 0) {
-            LOG_ERROR("Async connect to %s:%d failed: %s",
-                      ctx->config->remote_addr, ctx->config->remote_port, strerror(err));
+        if (setup_tls(conn, ctx) < 0) {
             connection_close(conn, ctx);
             return;
         }
@@ -604,6 +543,9 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         return;
     }
     if (conn->state == CONN_STATE_SOCKS5_UDP) {
+        if (conn->peer && conn->peer->state != CONN_STATE_PROXYING) {
+            return;
+        }
         handle_udp_proxying(conn, ctx, events);
         return;
     }

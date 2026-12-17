@@ -106,10 +106,15 @@ int trojan_build_header(uint8_t *buf, const char *password, const char *addr, ui
     buf[pos++] = 0x01; // CONNECT
 
     struct in_addr in;
+    struct in6_addr in6;
     if (inet_pton(AF_INET, addr, &in) == 1) {
         buf[pos++] = 0x01; // IPv4
         memcpy(buf + pos, &in.s_addr, 4);
         pos += 4;
+    } else if (inet_pton(AF_INET6, addr, &in6) == 1) {
+        buf[pos++] = 0x04;
+        memcpy(buf + pos, &in6, sizeof(in6));
+        pos += sizeof(in6);
     } else {
         size_t addr_len = strlen(addr);
         buf[pos++] = 0x03; // Domain

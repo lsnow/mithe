@@ -1,35 +1,14 @@
 #include "trojan.h"
 #include <sys/epoll.h>
-#include <arpa/inet.h>
-#include <netdb.h>
 #include <unistd.h>
 #include <errno.h>
 #include <openssl/err.h>
-
-static int start_async_connect(const char *addr, uint16_t port)
-{
-    struct hostent *host = gethostbyname(addr);
-    if (!host) {
-        return -1;
-    }
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    if (fd < 0) {
-        return -1;
-    }
-    struct sockaddr_in sin = { .sin_family = AF_INET, .sin_port = htons(port) };
-    memcpy(&sin.sin_addr, host->h_addr_list[0], sizeof(sin.sin_addr));
-    if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
 
 int server_init(server_context_t *ctx)
 {
     config_t *cfg = ctx->config;
     ctx->listen_fd = create_listening_socket(cfg->local_addr, cfg->local_port, cfg->tcp.reuse_port);
-    if (ctx->listen_fd < 0 || connection_set_nonblocking(ctx->listen_fd) < 0) {
+    if (ctx->listen_fd < 0) {
         LOG_ERROR("Failed to create listening socket: %s", strerror(errno));
         return -1;
     }
@@ -94,14 +73,8 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
     }
     const char *addr = ret < 0 ? ctx->config->target_addr : conn->dest_addr;
     uint16_t port = ret < 0 ? ctx->config->target_port : conn->dest_port;
-    int fd = start_async_connect(addr, port);
-    if (fd < 0) {
-        connection_close(conn, ctx);
-        return;
-    }
-    connection_t *dest = connection_new(fd, CONN_TYPE_SERVER);
+    connection_t *dest = connection_new(-1, CONN_TYPE_SERVER);
     if (!dest) {
-        close(fd);
         connection_close(conn, ctx);
         return;
     }
@@ -112,8 +85,7 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
     buffer_advance_read(in, avail);
     buffer_compact(in);
     conn->state = CONN_STATE_INIT; /* Only the outgoing fd completes connect(). */
-    dest->state = CONN_STATE_CONNECTING;
-    connection_register(ctx, dest, EPOLLIN | EPOLLOUT | EPOLLET);
+    dial_start(ctx, dest, addr, port);
 }
 
 void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events)
@@ -139,12 +111,6 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         return;
     }
     if (conn->state == CONN_STATE_CONNECTING && (events & EPOLLOUT)) {
-        int err;
-        socklen_t len = sizeof(err);
-        if (getsockopt(conn->fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err) {
-            connection_close(conn, ctx);
-            return;
-        }
         conn->state = conn->peer->state = CONN_STATE_PROXYING;
         conn->activity_ms = conn->peer->activity_ms = monotonic_ms();
     }

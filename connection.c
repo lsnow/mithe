@@ -62,9 +62,12 @@ void connection_close(connection_t *conn, server_context_t *ctx)
         return;
     }
     conn->state = CONN_STATE_CLOSING;
-    epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
-    if (conn->fd == ctx->listen_fd) {
-        ctx->listen_fd = -1;
+    dial_cancel(ctx, conn);
+    if (conn->fd >= 0) {
+        epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
+        if (conn->fd == ctx->listen_fd) {
+            ctx->listen_fd = -1;
+        }
     }
     if (conn->prev) {
         conn->prev->next = conn->next;
@@ -166,7 +169,23 @@ void connection_relay(connection_t *conn, server_context_t *ctx)
 /* Create listening socket */
 int create_listening_socket(const char *addr, uint16_t port, bool reuse_port)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_storage local = {0};
+    struct sockaddr_in *v4 = (struct sockaddr_in *)&local;
+    struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&local;
+    socklen_t len;
+    if (inet_pton(AF_INET, addr, &v4->sin_addr) == 1) {
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons(port);
+        len = sizeof(*v4);
+    } else if (inet_pton(AF_INET6, addr, &v6->sin6_addr) == 1) {
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons(port);
+        len = sizeof(*v6);
+    } else {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = socket(local.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
     }
@@ -177,13 +196,7 @@ int create_listening_socket(const char *addr, uint16_t port, bool reuse_port)
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
     }
 
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_port = htons(port);
-    inet_pton(AF_INET, addr, &sin.sin_addr);
-
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+    if (bind(fd, (struct sockaddr *)&local, len) < 0) {
         close(fd);
         return -1;
     }

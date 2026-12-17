@@ -23,6 +23,10 @@ int epoll_loop_init(server_context_t *ctx)
     ctx->listen_fd = -1;
     ctx->connections = NULL;
     ctx->retired = NULL;
+    if (resolver_init(ctx) < 0) {
+        close(ctx->epoll_fd);
+        return -1;
+    }
     ctx->running = true;
     return 0;
 }
@@ -34,6 +38,15 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
         conn->next->prev = conn;
     }
     ctx->connections = conn;
+    if (conn->fd < 0) {
+        conn->activity_ms = monotonic_ms();
+        return 0; /* Tracked during DNS resolution, no socket yet. */
+    }
+    return connection_watch(ctx, conn, events);
+}
+
+int connection_watch(server_context_t *ctx, connection_t *conn, uint32_t events)
+{
     if (conn->fd != ctx->listen_fd) {
         conn->activity_ms = monotonic_ms();
         events |= EPOLLRDHUP;
@@ -70,6 +83,9 @@ static void expire_connections(server_context_t *ctx, int64_t now)
         next = conn->next;
         int seconds;
         switch (conn->state) {
+            case CONN_STATE_RESOLVING:
+                seconds = ctx->config->dns_timeout;
+                break;
             case CONN_STATE_CONNECTING:
                 seconds = ctx->config->connect_timeout;
                 break;
@@ -93,7 +109,11 @@ static void expire_connections(server_context_t *ctx, int64_t now)
             if (next && next == conn->peer) {
                 next = next->next;
             }
-            connection_close(conn, ctx);
+            if (conn->state == CONN_STATE_CONNECTING) {
+                dial_retry(ctx, conn);
+            } else {
+                connection_close(conn, ctx);
+            }
         }
     }
 }
@@ -111,8 +131,25 @@ void epoll_loop_run(server_context_t *ctx)
         }
         for (int i = 0; i < nfds; i++) {
             connection_t *conn = events[i].data.ptr;
+            if (!conn) {
+                resolver_dispatch(ctx);
+                continue;
+            }
             if (conn->state == CONN_STATE_CLOSING) {
                 continue;
+            }
+            if (conn->state == CONN_STATE_CONNECTING) {
+                int error = 0;
+                socklen_t len = sizeof(error);
+                if (getsockopt(conn->fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error ||
+                    (events[i].events & (EPOLLERR | EPOLLHUP))) {
+                    dial_retry(ctx, conn);
+                    continue;
+                }
+                if (!(events[i].events & EPOLLOUT)) {
+                    continue;
+                }
+                dial_cancel(ctx, conn);
             }
             if (conn->fd == ctx->listen_fd) {
                 if (ctx->config->run_type == RUN_CLIENT) {
@@ -141,6 +178,7 @@ void epoll_loop_cleanup(server_context_t *ctx)
         connection_close(ctx->connections, ctx);
     }
     release_retired(ctx);
+    resolver_cleanup(ctx);
     if (ctx->listen_fd >= 0) {
         close(ctx->listen_fd);
     }

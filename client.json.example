@@ -7,6 +7,8 @@
     "password": [
         "your-password"
     ],
+    "dns_timeout": 5,
+    "dns_cache_ttl": 60,
     "log_level": 1,
     "ssl": {
         "verify": true,

@@ -26,12 +26,12 @@ def receive(sock, length):
 
 
 @contextmanager
-def proxy(directory, mode, tls, remote=0, **timeouts):
-    with socket.socket() as reserve:
-        reserve.bind((HOST, 0))
+def proxy(directory, mode, tls, remote=0, listen=HOST, upstream=HOST, **timeouts):
+    with socket.socket(socket.AF_INET6 if ':' in listen else socket.AF_INET) as reserve:
+        reserve.bind((listen, 0))
         port = reserve.getsockname()[1]
-    config = dict(run_type=mode, local_addr=HOST, local_port=port,
-                  remote_addr=HOST, remote_port=remote, password=['loopback'],
+    config = dict(run_type=mode, local_addr=listen, local_port=port,
+                  remote_addr=upstream, remote_port=remote, password=['loopback'],
                   ssl=tls, pool_size=1, log_level=2, **timeouts)
     path = directory / (mode + '.json')
     path.write_text(json.dumps(config))
@@ -40,7 +40,7 @@ def proxy(directory, mode, tls, remote=0, **timeouts):
         deadline = time.monotonic() + 4
         while proc.poll() is None and time.monotonic() < deadline:
             try:
-                with socket.create_connection((HOST, port), timeout=1):
+                with socket.create_connection((listen, port), timeout=1):
                     break
             except ConnectionRefusedError:
                 time.sleep(.02)
@@ -59,11 +59,18 @@ def proxy(directory, mode, tls, remote=0, **timeouts):
             raise RuntimeError(f'{mode} exited with {status}')
 
 
-def request(sock, port, early=b''):
+def request(sock, port, early=b'', host=HOST):
     sock.sendall(b'\x05\x01')
     sock.sendall(b'\x00')
     assert receive(sock, 2) == b'\x05\x00'
-    sock.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(HOST) + port.to_bytes(2, 'big') + early)
+    if ':' in host:
+        addr = b'\x04' + socket.inet_pton(socket.AF_INET6, host)
+    elif host == HOST:
+        addr = b'\x01' + socket.inet_aton(host)
+    else:
+        name = host.encode('ascii')
+        addr = bytes([3, len(name)]) + name
+    sock.sendall(b'\x05\x01\x00' + addr + port.to_bytes(2, 'big') + early)
 
 
 def fd_count(proc):
@@ -71,9 +78,9 @@ def fd_count(proc):
 
 
 @contextmanager
-def tunnel(client, target):
-    with socket.create_connection((HOST, client), timeout=4) as sock:
-        request(sock, target.getsockname()[1])
+def tunnel(client, target, host=HOST, listen=HOST):
+    with socket.create_connection((listen, client), timeout=4) as sock:
+        request(sock, target.getsockname()[1], host=host)
         assert receive(sock, 10)[:2] == b'\x05\x00'
         with target.accept()[0] as dest:
             dest.settimeout(4)
@@ -135,12 +142,69 @@ def check_timeouts(directory, target, cert, key):
                 assert time.monotonic() - start >= 2.3
 
 
+def check_addresses(directory, target, cert, key):
+    tls = dict(cert=cert, sni='localhost')
+    with proxy(directory, 'server', dict(cert=cert, key=key)) as (server, _):
+        with proxy(directory, 'client', tls, server, upstream='localhost') as (client, _):
+            with tunnel(client, target, 'localhost') as (sock, dest):
+                sock.sendall(b'domain')
+                assert receive(dest, 6) == b'domain'
+    try:
+        v6 = socket.socket(socket.AF_INET6)
+        v6.bind(('::1', 0))
+    except OSError as exc:
+        print('IPv6 loopback unavailable:', exc)
+        return
+    with v6:
+        v6.listen()
+        v6.settimeout(4)
+        with proxy(directory, 'server', dict(cert=cert, key=key), listen='::1') as (server, _):
+            with proxy(directory, 'client', tls, server, listen='::1', upstream='::1') as (client, _):
+                with tunnel(client, v6, '::1', '::1') as (sock, dest):
+                    dest.sendall(b'ipv6')
+                    assert receive(sock, 4) == b'ipv6'
+
+
+def check_dns(directory, target, cert, key):
+    log = directory / 'queries'
+    os.environ['TEST_DNS_LOG'] = str(log)
+    with proxy(directory, 'server', dict(cert=cert, key=key), dns_timeout=1,
+               dns_cache_ttl=1) as (server, _):
+        with proxy(directory, 'client', dict(cert=cert, sni='localhost'), server) as (client, _):
+            with socket.create_connection((HOST, client), timeout=4) as slow:
+                request(slow, target.getsockname()[1], host='slow.test')
+                assert receive(slow, 10)[:2] == b'\x05\x00'
+                deadline = time.monotonic() + 2
+                while not log.exists() or 'slow.test' not in log.read_text():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError('DNS worker did not start')
+                    time.sleep(.01)
+                start = time.monotonic()
+                for _ in range(2):
+                    with tunnel(client, target, 'retry.test') as (sock, dest):
+                        sock.sendall(b'fast')
+                        assert receive(dest, 4) == b'fast'
+                assert log.read_text().splitlines().count('retry.test') == 1
+                assert slow.recv(1) == b''
+                assert time.monotonic() - start < 1.9, 'slow DNS blocked the event loop'
+            # A late result must not connect to the target or populate the cache.
+            time.sleep(max(0, start + 2.2 - time.monotonic()))
+            with tunnel(client, target, 'retry.test') as (sock, dest):
+                dest.sendall(b'expired')
+                assert receive(sock, 7) == b'expired'
+            assert log.read_text().splitlines().count('retry.test') == 2
+
+
 def run(directory, target):
     cert, key = str(directory / 'cert.pem'), str(directory / 'key.pem')
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
                     '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
                     '-days', '1', '-keyout', key, '-out', cert], check=True,
                    stderr=subprocess.DEVNULL)
+    if '--dns' in sys.argv:
+        check_dns(directory, target, cert, key)
+        return
+    check_addresses(directory, target, cert, key)
     port = target.getsockname()[1]
     with proxy(directory, 'server', dict(cert=cert, key=key)) as (server, sp):
         for tls in [dict(cert=cert, sni='wrong.invalid'), dict(sni='localhost')]:

@@ -45,6 +45,8 @@ typedef struct {
     char password[256];
     log_level_t log_level;
     
+    int dns_timeout;
+    int dns_cache_ttl;
     int connect_timeout;
     int handshake_timeout;
     int idle_timeout;
@@ -88,6 +90,7 @@ typedef enum {
     CONN_STATE_SOCKS5_REQ,
     CONN_STATE_SOCKS5_UDP,
     CONN_STATE_TROJAN_HEADER,
+    CONN_STATE_RESOLVING,
     CONN_STATE_CONNECTING,
     CONN_STATE_PROXYING,
     CONN_STATE_CLOSING
@@ -152,6 +155,7 @@ typedef struct connection {
     conn_type_t type;
     conn_state_t state;
     int64_t activity_ms;
+    struct dial *dial;
     bool read_eof;
     bool write_closed;
     SSL *ssl;
@@ -178,6 +182,7 @@ typedef struct {
     config_t *config;
     connection_t *connections;
     connection_t *retired;
+    struct resolver *resolver;
     volatile sig_atomic_t running;
 } server_context_t;
 
@@ -263,6 +268,13 @@ void epoll_loop_run(server_context_t *ctx);
 void epoll_loop_cleanup(server_context_t *ctx);
 
 int64_t monotonic_ms(void);
+int connection_watch(server_context_t *ctx, connection_t *conn, uint32_t events);
+int resolver_init(server_context_t *ctx);
+void resolver_cleanup(server_context_t *ctx);
+void resolver_dispatch(server_context_t *ctx);
+void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port);
+void dial_retry(server_context_t *ctx, connection_t *conn);
+void dial_cancel(server_context_t *ctx, connection_t *conn);
 /* Registration takes ownership even on failure. */
 int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events);
 void connection_relay(connection_t *conn, server_context_t *ctx);
