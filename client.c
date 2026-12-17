@@ -513,6 +513,7 @@ static void handle_connecting(connection_t *conn, server_context_t *ctx, uint32_
 
         /* Connection established - start SSL handshake */
         conn->state = CONN_STATE_HANDSHAKING;
+        conn->activity_ms = monotonic_ms();
     }
 }
 
@@ -576,12 +577,13 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
         int len = socks5_build_response(buffer_write_ptr(&local->tx_buf), 0, NULL, 0);
         buffer_advance_write(&local->tx_buf, len);
         conn->state = local->state = CONN_STATE_PROXYING;
+        conn->activity_ms = local->activity_ms = monotonic_ms();
     }
 }
 
 void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events)
 {
-    if (events & EPOLLERR || events & EPOLLHUP) {
+    if ((events & EPOLLERR) || ((events & EPOLLHUP) && conn->state != CONN_STATE_PROXYING)) {
         connection_close(conn, ctx);
         return;
     }

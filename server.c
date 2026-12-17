@@ -118,7 +118,7 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
 
 void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events)
 {
-    if (events & (EPOLLERR | EPOLLHUP)) {
+    if ((events & EPOLLERR) || ((events & EPOLLHUP) && conn->state != CONN_STATE_PROXYING)) {
         connection_close(conn, ctx);
         return;
     }
@@ -146,6 +146,7 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
             return;
         }
         conn->state = conn->peer->state = CONN_STATE_PROXYING;
+        conn->activity_ms = conn->peer->activity_ms = monotonic_ms();
     }
     if (conn->state == CONN_STATE_PROXYING) {
         connection_relay(conn, ctx);

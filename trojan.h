@@ -45,6 +45,10 @@ typedef struct {
     char password[256];
     log_level_t log_level;
     
+    int connect_timeout;
+    int handshake_timeout;
+    int idle_timeout;
+
     /* Connection pool config: enabled when pool_size > 1 */
     int pool_size;  /* Default: 3, set to 1 to disable pool */
     
@@ -147,6 +151,9 @@ typedef struct connection {
     int fd;
     conn_type_t type;
     conn_state_t state;
+    int64_t activity_ms;
+    bool read_eof;
+    bool write_closed;
     SSL *ssl;
     BIO *rbio;
     BIO *wbio;
@@ -255,6 +262,7 @@ int epoll_loop_init(server_context_t *ctx);
 void epoll_loop_run(server_context_t *ctx);
 void epoll_loop_cleanup(server_context_t *ctx);
 
+int64_t monotonic_ms(void);
 /* Registration takes ownership even on failure. */
 int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events);
 void connection_relay(connection_t *conn, server_context_t *ctx);
@@ -283,6 +291,8 @@ simple_session_t *server_find_or_create_session(uint32_t session_id, int client_
 void server_cleanup_expired_sessions(void);
 
 /* Buffer I/O functions */
+/* Reads return bytes, 0 for would-block, BUFFER_EOF for clean EOF, -1 on error. */
+#define BUFFER_EOF (-2)
 int buffer_read_from_socket(buffer_t *buf, int fd);
 int buffer_write_to_socket(buffer_t *buf, int fd);
 int buffer_read_from_ssl(buffer_t *buf, SSL *ssl);

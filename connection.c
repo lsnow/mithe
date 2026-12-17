@@ -34,7 +34,7 @@ void connection_free(connection_t *conn)
     }
 
     if (conn->ssl) {
-        if (SSL_is_init_finished(conn->ssl)) {
+        if (!conn->write_closed && SSL_is_init_finished(conn->ssl)) {
             SSL_shutdown(conn->ssl);
         }
         SSL_free(conn->ssl);
@@ -92,6 +92,26 @@ void connection_close(connection_t *conn, server_context_t *ctx)
     }
 }
 
+/* Send only our FIN or close_notify; the reverse stream is still readable. */
+static int finish_write(connection_t *dst)
+{
+    if (dst->write_closed) {
+        return 0;
+    }
+    if (dst->ssl) {
+        ERR_clear_error();
+        int ret = SSL_shutdown(dst->ssl);
+        if (ret < 0) {
+            int err = SSL_get_error(dst->ssl, ret);
+            return (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) ? 0 : -1;
+        }
+    } else if (shutdown(dst->fd, SHUT_WR) < 0 && errno != ENOTCONN) {
+        return -1;
+    }
+    dst->write_closed = true;
+    return 0;
+}
+
 /* Drain one direction to EAGAIN. Never change a pending SSL_write buffer.
  * A writable event on dst resumes the paused read on src. */
 static int relay_direction(connection_t *src, connection_t *dst)
@@ -101,10 +121,16 @@ static int relay_direction(connection_t *src, connection_t *dst)
         if (buffer_avail_read(out)) {
             int n = dst->ssl ? buffer_write_to_ssl(out, dst->ssl)
                              : buffer_write_to_socket(out, dst->fd);
+            if (n > 0) {
+                src->activity_ms = dst->activity_ms = monotonic_ms();
+            }
             if (n < 0 || buffer_avail_read(out)) {
                 return n;
             }
             buffer_compact(out);
+        }
+        if (src->read_eof) {
+            return finish_write(dst);
         }
         /* A SOCKS5 request can be followed by application bytes in the same read. */
         size_t pending = buffer_avail_read(&src->rx_buf);
@@ -117,16 +143,22 @@ static int relay_direction(connection_t *src, connection_t *dst)
         }
         int n = src->ssl ? buffer_read_from_ssl(out, src->ssl)
                          : buffer_read_from_socket(out, src->fd);
+        if (n == BUFFER_EOF) {
+            src->read_eof = true;
+            return finish_write(dst);
+        }
         if (n <= 0) {
             return n;
         }
+        src->activity_ms = dst->activity_ms = monotonic_ms();
     }
 }
 
 void connection_relay(connection_t *conn, server_context_t *ctx)
 {
     connection_t *peer = conn->peer;
-    if (!peer || relay_direction(peer, conn) < 0 || relay_direction(conn, peer) < 0) {
+    if (!peer || relay_direction(peer, conn) < 0 || relay_direction(conn, peer) < 0 ||
+        (conn->write_closed && peer->write_closed)) {
         connection_close(conn, ctx);
     }
 }
@@ -183,7 +215,7 @@ int buffer_read_from_socket(buffer_t *buf, int fd)
             buffer_advance_write(buf, n);
             total_read += n;
         } else if (n == 0) {
-            return total_read ? total_read : -1;
+            return total_read ? total_read : BUFFER_EOF;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
@@ -243,7 +275,10 @@ int buffer_read_from_ssl(buffer_t *buf, SSL *ssl)
             if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
                 break;
             }
-            return total_read ? total_read : -1;
+            if (err == SSL_ERROR_ZERO_RETURN) {
+                return total_read ? total_read : BUFFER_EOF;
+            }
+            return -1;
         }
     }
     

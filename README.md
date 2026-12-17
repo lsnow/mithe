@@ -60,8 +60,8 @@ LOOPBACK_CONNECTIONS=1000 LOOPBACK_BLOCKS=1600 python3 tests/loopback.py ./troja
 
 The loopback test requires Python 3, Linux `/proc`, and an OpenSSL CLI supporting
 `req -addext`. It generates a temporary certificate, deliberately rejects two
-invalid TLS identities, checks byte-for-byte transfers, and checks descriptor
-cleanup. Meson registers the loopback test when Python and OpenSSL are available.
+invalid TLS identities, and checks HTTP/HTTPS, byte-for-byte transfers,
+bidirectional half-close, handshake and idle timeouts, and descriptor cleanup. Meson registers the loopback test when Python and OpenSSL are available.
 
 ### Dependencies
 
@@ -121,6 +121,22 @@ cleanup. Meson registers the loopback test when Python and OpenSSL are available
     }
 }
 ```
+
+### TCP timeouts
+
+Both modes accept the following top-level options (defaults in seconds):
+
+| Option | Default | Applies to |
+| --- | ---: | --- |
+| `connect_timeout` | 10 | Outbound TCP connect, excluding DNS resolution |
+| `handshake_timeout` | 10 | SOCKS5 negotiation, outgoing TLS handshake, or incoming TLS handshake plus Trojan header |
+| `idle_timeout` | 300 | TCP relay with no data read or written in either direction |
+
+Set an individual timeout to `0` to disable it. Negative values are rejected.
+The event loop checks deadlines every 250 ms using a monotonic clock. A TCP
+half-close drains pending bytes and ends only that direction; the reverse path
+remains available until its own EOF, a transport error, or idle expiry. UDP
+sessions are not subject to the TCP idle timeout.
 
 ### SSL Optimization Options
 

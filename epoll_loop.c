@@ -1,8 +1,18 @@
 #include <sys/epoll.h>
 #include <unistd.h>
+#include <time.h>
 #include <netinet/tcp.h>
 #include <errno.h>
 #include "trojan.h"
+
+#define SWEEP_MS 250
+
+int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 int epoll_loop_init(server_context_t *ctx)
 {
@@ -25,6 +35,8 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
     }
     ctx->connections = conn;
     if (conn->fd != ctx->listen_fd) {
+        conn->activity_ms = monotonic_ms();
+        events |= EPOLLRDHUP;
         int no_delay = ctx->config->tcp.no_delay;
         int keep_alive = ctx->config->tcp.keep_alive;
         if (setsockopt(conn->fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) < 0 ||
@@ -51,11 +63,48 @@ static void release_retired(server_context_t *ctx)
     }
 }
 
+static void expire_connections(server_context_t *ctx, int64_t now)
+{
+    connection_t *next;
+    for (connection_t *conn = ctx->connections; conn; conn = next) {
+        next = conn->next;
+        int seconds;
+        switch (conn->state) {
+            case CONN_STATE_CONNECTING:
+                seconds = ctx->config->connect_timeout;
+                break;
+            case CONN_STATE_SOCKS5_AUTH:
+            case CONN_STATE_SOCKS5_REQ:
+            case CONN_STATE_HANDSHAKING:
+            case CONN_STATE_TROJAN_HEADER:
+                seconds = ctx->config->handshake_timeout;
+                break;
+            case CONN_STATE_PROXYING:
+                if (conn->peer && conn->peer->state == CONN_STATE_SOCKS5_UDP) {
+                    continue;
+                }
+                seconds = ctx->config->idle_timeout;
+                break;
+            default:
+                continue; /* Listener or endpoint waiting on its connecting peer. */
+        }
+        if (seconds && now - conn->activity_ms >= (int64_t)seconds * 1000) {
+            /* Closing a pair unlinks both endpoints and reuses their next fields. */
+            if (next && next == conn->peer) {
+                next = next->next;
+            }
+            connection_close(conn, ctx);
+        }
+    }
+}
+
 void epoll_loop_run(server_context_t *ctx)
 {
     struct epoll_event events[MAX_EVENTS];
+    int64_t sweep = monotonic_ms() + SWEEP_MS;
     while (ctx->running) {
-        int nfds = epoll_wait(ctx->epoll_fd, events, MAX_EVENTS, -1);
+        int64_t wait = sweep - monotonic_ms();
+        int nfds = epoll_wait(ctx->epoll_fd, events, MAX_EVENTS, wait > 0 ? (int)wait : 0);
         if (nfds < 0 && errno != EINTR) {
             LOG_ERROR("epoll_wait: %s", strerror(errno));
             break;
@@ -76,6 +125,11 @@ void epoll_loop_run(server_context_t *ctx)
             } else {
                 server_handle_connection(conn, ctx, events[i].events);
             }
+        }
+        int64_t now = monotonic_ms();
+        if (now >= sweep) {
+            expire_connections(ctx, now);
+            sweep = now + SWEEP_MS;
         }
         release_retired(ctx);
     }
