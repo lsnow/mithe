@@ -2,7 +2,9 @@
 #define TROJAN_H
 
 #include <stdint.h>
+#include <string.h>
 #include <stdbool.h>
+#include <signal.h>
 #include <netinet/in.h>
 #include <openssl/ssl.h>
 #include <sys/socket.h>
@@ -168,7 +170,8 @@ typedef struct {
     SSL_CTX *ssl_ctx;
     config_t *config;
     connection_t *connections;
-    bool running;
+    connection_t *retired;
+    volatile sig_atomic_t running;
 } server_context_t;
 
 /* Simple pool connection */
@@ -235,9 +238,13 @@ void log_msg(log_level_t level, const char *fmt, ...);
 int sha224_hash(const uint8_t *input, size_t len, char *output);
 
 /* SOCKS5 functions */
+/* Both header parsers return 0 on success, 1 for incomplete input, -1 on error. */
 int socks5_parse_request(const uint8_t *data, size_t len, char *addr, uint16_t *port, size_t *consumed, uint8_t *cmd);
 int socks5_build_response(uint8_t *buf, uint8_t rep, const char *addr, uint16_t port);
 int socks5_build_udp_response(uint8_t *buf, const struct sockaddr *addr);
+int udp_packet_parse(const uint8_t *data, size_t len, struct sockaddr_storage *addr,
+                     uint8_t **payload, size_t *payload_len);
+int udp_packet_build(uint8_t *buf, const struct sockaddr *addr, const uint8_t *payload, size_t payload_len);
 
 /* Trojan protocol functions */
 int trojan_parse_header(const uint8_t *data, size_t len, const char *password, char *addr, uint16_t *port, size_t *consumed);
@@ -247,6 +254,10 @@ int trojan_build_header(uint8_t *buf, const char *password, const char *addr, ui
 int epoll_loop_init(server_context_t *ctx);
 void epoll_loop_run(server_context_t *ctx);
 void epoll_loop_cleanup(server_context_t *ctx);
+
+/* Registration takes ownership even on failure. */
+int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events);
+void connection_relay(connection_t *conn, server_context_t *ctx);
 
 /* Connection functions */
 connection_t *connection_new(int fd, conn_type_t type);

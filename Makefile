@@ -1,30 +1,49 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -O2 -std=c99 -D_GNU_SOURCE
-LDFLAGS = -lssl -lcrypto -lpthread
+CPPFLAGS += -D_GNU_SOURCE
+CFLAGS += -Wall -Wextra -std=c99 -MMD -MP
+LDLIBS += -lssl -lcrypto -lpthread
+MODE ?= release
+ifeq ($(MODE),debug)
+CFLAGS += -Og -g
+else
+CFLAGS += -O2
+endif
+ifneq ($(SANITIZE),)
+CFLAGS += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer -g
+LDFLAGS += -fsanitize=$(SANITIZE)
+endif
 
-SRCS = main.c config.c log.c crypto.c socks5.c trojan_proto.c \
-       connection.c epoll_loop.c client.c server.c
-
-OBJS = $(SRCS:.c=.o)
+OBJDIR = build/make-$(MODE)$(if $(SANITIZE),-$(SANITIZE))
+SRCS := $(file <sources.txt)
+OBJS := $(addprefix $(OBJDIR)/,$(SRCS:.c=.o))
 TARGET = trojan
 
-.PHONY: all clean
-
+.PHONY: all clean test install uninstall FORCE
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
-	$(CC) $(OBJS) -o $(TARGET) $(LDFLAGS)
+$(TARGET): $(OBJDIR)/trojan FORCE
+	cp -f $< $@
 
-%.o: %.c trojan.h sjson.h
-	$(CC) $(CFLAGS) -c $< -o $@
+$(OBJDIR)/trojan: $(OBJS) sources.txt
+	$(CC) $(LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
+
+$(OBJDIR)/%.o: %.c Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+-include $(OBJS:.o=.d)
+
+test: $(TARGET)
+	./$(TARGET) -t -c client.json.example
+	./$(TARGET) -t -c server.json.example
+	python3 tests/loopback.py ./$(TARGET)
 
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -rf build/make-release build/make-debug build/make-release-* build/make-debug-*
+	rm -f $(TARGET) $(SRCS:.c=.o)
 
-# Install target
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
-
 install: $(TARGET)
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(TARGET) $(DESTDIR)$(BINDIR)

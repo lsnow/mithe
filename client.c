@@ -78,22 +78,22 @@ int client_init(server_context_t *ctx)
         return -1;
     }
 
-    SSL_CTX_set_default_verify_paths(ctx->ssl_ctx);
-
-    if (!ctx->config->ssl.verify) {
-        SSL_CTX_set_verify(ctx->ssl_ctx, SSL_VERIFY_NONE, NULL);
-    }
-
-    if (ctx->config->ssl.cert[0]) {
-        SSL_CTX_load_verify_locations(ctx->ssl_ctx, ctx->config->ssl.cert, NULL);
+    if (ctx->config->ssl.verify) {
+        SSL_CTX_set_verify(ctx->ssl_ctx, SSL_VERIFY_PEER, NULL);
+        const char *cert = ctx->config->ssl.cert;
+        int ok = *cert ? SSL_CTX_load_verify_locations(ctx->ssl_ctx, cert, NULL)
+                       : SSL_CTX_set_default_verify_paths(ctx->ssl_ctx);
+        if (!ok) {
+            LOG_ERROR("Cannot load trusted certificates: %s", ERR_error_string(ERR_get_error(), NULL));
+            return -1;
+        }
     }
 
     /* Add listen fd to epoll */
     connection_t *listener = connection_new(ctx->listen_fd, CONN_TYPE_CLIENT);
-    struct epoll_event ev;
-    ev.events = EPOLLIN;
-    ev.data.ptr = listener;
-    epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, ctx->listen_fd, &ev);
+    if (!listener || connection_register(ctx, listener, EPOLLIN) < 0) {
+        return -1;
+    }
 
     LOG_INFO("Client listening on %s:%d", ctx->config->local_addr, ctx->config->local_port);
     return 0;
@@ -112,32 +112,38 @@ void client_handle_accept(server_context_t *ctx)
     connection_set_nonblocking(client_fd);
 
     connection_t *conn = connection_new(client_fd, CONN_TYPE_CLIENT);
+    if (!conn) {
+        close(client_fd);
+        return;
+    }
     conn->state = CONN_STATE_SOCKS5_AUTH;
-
-    struct epoll_event ev;
-    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
-    ev.data.ptr = conn;
-    epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, client_fd, &ev);
+    if (connection_register(ctx, conn, EPOLLIN | EPOLLOUT | EPOLLET) < 0) {
+        return;
+    }
 
     LOG_INFO("New client connection from %s:%d",
              inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
 }
 
-static void handle_socks5_auth(connection_t *conn, server_context_t *ctx, uint32_t events)
+static void handle_socks5_auth(connection_t *conn, server_context_t *ctx)
 {
-    char buf[256];
-    ssize_t n = recv(conn->fd, buf, sizeof(buf), 0);
-    if (n <= 0) {
-        if (n < 0 && errno == EAGAIN) {
-            return;
-        }
+    buffer_t *in = &conn->rx_buf;
+    if (buffer_read_from_socket(in, conn->fd) < 0) {
         connection_close(conn, ctx);
         return;
     }
-
-    /* Send no-auth method */
-    uint8_t resp[] = {0x05, 0x00};
-    send(conn->fd, resp, 2, MSG_NOSIGNAL);
+    uint8_t *data = buffer_read_ptr(in);
+    if (buffer_avail_read(in) < 2 || buffer_avail_read(in) < 2u + data[1]) {
+        return;
+    }
+    bool ok = data[0] == 5 && memchr(data + 2, 0, data[1]);
+    uint8_t resp[] = {5, ok ? 0 : 0xff};
+    if (send(conn->fd, resp, sizeof(resp), MSG_NOSIGNAL) != sizeof(resp) || !ok) {
+        connection_close(conn, ctx);
+        return;
+    }
+    buffer_advance_read(in, 2u + data[1]);
+    buffer_compact(in);
     conn->state = CONN_STATE_SOCKS5_REQ;
 }
 
@@ -195,27 +201,54 @@ static int handle_udp_associate(connection_t *conn, server_context_t *ctx)
     if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, udp_fd, &ev) < 0) {
         LOG_ERROR("Failed to add UDP socket to epoll: %s", strerror(errno));
         close(udp_fd);
+        conn->peer_fd = -1;
         return -1;
     }
 
     return 0;
 }
 
-static void handle_socks5_req(connection_t *conn, server_context_t *ctx, uint32_t events)
+static int setup_tls(connection_t *remote, server_context_t *ctx)
 {
-    uint8_t buf[512];
-    ssize_t n = recv(conn->fd, buf, sizeof(buf), 0);
-    if (n <= 0) {
-        if (n < 0 && errno == EAGAIN) {
-            return;
+    config_t *cfg = ctx->config;
+    const char *name = cfg->ssl.sni[0] ? cfg->ssl.sni : cfg->remote_addr;
+    remote->ssl = SSL_new(ctx->ssl_ctx);
+    if (!remote->ssl || !SSL_set_fd(remote->ssl, remote->fd)) {
+        return -1;
+    }
+    SSL_set_connect_state(remote->ssl);
+    struct in6_addr ip;
+    bool numeric = inet_pton(AF_INET, name, &ip) == 1 || inet_pton(AF_INET6, name, &ip) == 1;
+    if (!numeric && !SSL_set_tlsext_host_name(remote->ssl, name)) {
+        return -1;
+    }
+    if (cfg->ssl.verify && cfg->ssl.verify_hostname) {
+        X509_VERIFY_PARAM *param = SSL_get0_param(remote->ssl);
+        int ok = numeric ? X509_VERIFY_PARAM_set1_ip_asc(param, name)
+                         : X509_VERIFY_PARAM_set1_host(param, name, 0);
+        if (!ok) {
+            return -1;
         }
+    }
+    return 0;
+}
+
+static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
+{
+    buffer_t *in = &conn->rx_buf;
+    if (buffer_read_from_socket(in, conn->fd) < 0) {
         connection_close(conn, ctx);
         return;
     }
-
+    uint8_t *buf = buffer_read_ptr(in);
+    size_t n = buffer_avail_read(in);
     uint8_t cmd;
     size_t consumed = 0;
-    if (socks5_parse_request(buf, n, conn->dest_addr, &conn->dest_port, &consumed, &cmd) < 0) {
+    int result = socks5_parse_request(buf, n, conn->dest_addr, &conn->dest_port, &consumed, &cmd);
+    if (result > 0) {
+        return;
+    }
+    if (result < 0) {
         connection_close(conn, ctx);
         return;
     }
@@ -234,52 +267,11 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx, uint32_
         /* Change state to UDP mode */
         conn->state = CONN_STATE_SOCKS5_UDP;
 
-        /* Start async connect to remote server for the control channel */
-        int remote_fd = start_async_connect(ctx->config->remote_addr, ctx->config->remote_port);
-        if (remote_fd < 0) {
-            LOG_ERROR("Failed to start async connect to remote server %s:%d for UDP control channel: %s",
-                      ctx->config->remote_addr, ctx->config->remote_port, strerror(errno));
-            connection_close(conn, ctx);
-            return;
-        }
-
-        connection_t *remote = connection_new(remote_fd, CONN_TYPE_CLIENT);
-        remote->ssl = SSL_new(ctx->ssl_ctx);
-        SSL_set_fd(remote->ssl, remote_fd);
-
-        if (ctx->config->ssl.sni[0]) {
-            SSL_set_tlsext_host_name(remote->ssl, ctx->config->ssl.sni);
-        } else {
-            SSL_set_tlsext_host_name(remote->ssl, ctx->config->remote_addr);
-        }
-
-        remote->state = CONN_STATE_HANDSHAKING;
-        remote->peer = conn;
-        conn->peer = remote;
-
-        /* Move remaining data from SOCKS5 request to remote tx buffer */
-        if ((size_t)n > consumed) {
-            size_t remaining = n - consumed;
-            if (remaining <= buffer_avail_write(&remote->tx_buf)) {
-                memcpy(buffer_write_ptr(&remote->tx_buf), buf + consumed, remaining);
-                buffer_advance_write(&remote->tx_buf, remaining);
-            }
-        }
-
-        struct epoll_event ev;
-        ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
-        ev.data.ptr = remote;
-        epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, remote_fd, &ev);
-
-        remote->state = CONN_STATE_CONNECTING;
-        return;
+    } else {
+        conn->state = CONN_STATE_INIT;
     }
-
-    /* For CONNECT command, proceed with existing TCP proxy logic */
-    /* Send success response */
-    uint8_t resp[10];
-    int resp_len = socks5_build_response(resp, 0, NULL, 0);
-    send(conn->fd, resp, resp_len, MSG_NOSIGNAL);
+    buffer_advance_read(in, consumed);
+    buffer_compact(in);
 
     /* Start async connect to remote server */
     int remote_fd = start_async_connect(ctx->config->remote_addr, ctx->config->remote_port);
@@ -291,35 +283,20 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx, uint32_
     }
 
     connection_t *remote = connection_new(remote_fd, CONN_TYPE_CLIENT);
-    remote->ssl = SSL_new(ctx->ssl_ctx);
-    SSL_set_fd(remote->ssl, remote_fd);
-
-    if (ctx->config->ssl.sni[0]) {
-        SSL_set_tlsext_host_name(remote->ssl, ctx->config->ssl.sni);
-    } else {
-        SSL_set_tlsext_host_name(remote->ssl, ctx->config->remote_addr);
+    if (!remote) {
+        close(remote_fd);
+        connection_close(conn, ctx);
+        return;
     }
-
-    remote->state = CONN_STATE_HANDSHAKING;
+    if (setup_tls(remote, ctx) < 0) {
+        connection_free(remote);
+        connection_close(conn, ctx);
+        return;
+    }
     remote->peer = conn;
     conn->peer = remote;
-
-    /* Move remaining data from SOCKS5 request to remote tx buffer */
-    if ((size_t)n > consumed) {
-        size_t remaining = n - consumed;
-        if (remaining <= buffer_avail_write(&remote->tx_buf)) {
-            memcpy(buffer_write_ptr(&remote->tx_buf), buf + consumed, remaining);
-            buffer_advance_write(&remote->tx_buf, remaining);
-        }
-    }
-
-    struct epoll_event ev;
-    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
-    ev.data.ptr = remote;
-    epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, remote_fd, &ev);
-
-    conn->state = CONN_STATE_CONNECTING;
     remote->state = CONN_STATE_CONNECTING;
+    connection_register(ctx, remote, EPOLLIN | EPOLLOUT | EPOLLET);
 }
 
 static void handle_udp_data(connection_t *conn, server_context_t *ctx)
@@ -539,13 +516,14 @@ static void handle_connecting(connection_t *conn, server_context_t *ctx, uint32_
     }
 }
 
-static void handle_handshaking(connection_t *conn, server_context_t *ctx, uint32_t events)
+static void handle_handshaking(connection_t *conn, server_context_t *ctx)
 {
     if (!conn->ssl) {
         connection_close(conn, ctx);
         return;
     }
 
+    ERR_clear_error();
     int ret = SSL_do_handshake(conn->ssl);
     if (ret <= 0) {
         int err = SSL_get_error(conn->ssl, ret);
@@ -594,83 +572,10 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx, uint32
             buffer_advance_write(&conn->tx_buf, header_len);
         }
 
-        conn->state = CONN_STATE_PROXYING;
-        if (conn->peer) {
-            conn->peer->state = CONN_STATE_PROXYING;
-        }
-    }
-}
-
-static void handle_proxying(connection_t *conn, server_context_t *ctx, uint32_t events)
-{
-    if (!conn->peer) {
-        connection_close(conn, ctx);
-        return;
-    }
-
-    /* Read from this connection to its rx_buf, then forward to peer's tx_buf */
-    if (events & EPOLLIN) {
-        int n;
-        if (conn->ssl) {
-            n = buffer_read_from_ssl(&conn->rx_buf, conn->ssl);
-        } else {
-            n = buffer_read_from_socket(&conn->rx_buf, conn->fd);
-        }
-        
-        if (n < 0) {
-            connection_close(conn, ctx);
-            return;
-        }
-
-        /* Move data from rx_buf to peer's tx_buf */
-        size_t avail = buffer_avail_read(&conn->rx_buf);
-        size_t space = buffer_avail_write(&conn->peer->tx_buf);
-        size_t to_copy = (avail < space) ? avail : space;
-        
-        if (to_copy > 0) {
-            memcpy(buffer_write_ptr(&conn->peer->tx_buf),
-                   buffer_read_ptr(&conn->rx_buf), to_copy);
-            buffer_advance_write(&conn->peer->tx_buf, to_copy);
-            buffer_advance_read(&conn->rx_buf, to_copy);
-        }
-
-        if (buffer_avail_read(&conn->rx_buf) == 0) {
-            buffer_compact(&conn->rx_buf);
-        }
-    }
-
-    /* Write from tx_buf to socket */
-    if ((events & EPOLLOUT) && buffer_avail_read(&conn->tx_buf) > 0) {
-        int n;
-        if (conn->ssl) {
-            n = buffer_write_to_ssl(&conn->tx_buf, conn->ssl);
-        } else {
-            n = buffer_write_to_socket(&conn->tx_buf, conn->fd);
-        }
-        
-        if (n < 0) {
-            connection_close(conn, ctx);
-            return;
-        }
-
-        if (buffer_avail_read(&conn->tx_buf) == 0) {
-            buffer_compact(&conn->tx_buf);
-        }
-    }
-
-    /* If peer has data in tx_buf, we need to write it */
-    if (buffer_avail_read(&conn->tx_buf) > 0) {
-        int n;
-        if (conn->ssl) {
-            n = buffer_write_to_ssl(&conn->tx_buf, conn->ssl);
-        } else {
-            n = buffer_write_to_socket(&conn->tx_buf, conn->fd);
-        }
-        
-        if (n < 0) {
-            connection_close(conn, ctx);
-            return;
-        }
+        connection_t *local = conn->peer;
+        int len = socks5_build_response(buffer_write_ptr(&local->tx_buf), 0, NULL, 0);
+        buffer_advance_write(&local->tx_buf, len);
+        conn->state = local->state = CONN_STATE_PROXYING;
     }
 }
 
@@ -688,37 +593,29 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         handle_udp_data(conn, ctx);
     }
 
-    switch (conn->state) {
-        case CONN_STATE_SOCKS5_AUTH:
-            handle_socks5_auth(conn, ctx, events);
-            break;
-
-        case CONN_STATE_SOCKS5_REQ:
-            handle_socks5_req(conn, ctx, events);
-            break;
-
-        case CONN_STATE_SOCKS5_UDP:
-            handle_udp_proxying(conn, ctx, events);
-            break;
-
-        case CONN_STATE_CONNECTING:
-            handle_connecting(conn, ctx, events);
-            break;
-
-        case CONN_STATE_HANDSHAKING:
-            handle_handshaking(conn, ctx, events);
-            break;
-
-        case CONN_STATE_PROXYING:
-            handle_proxying(conn, ctx, events);
-            break;
-
-        default:
-            break;
+    /* ET: advance immediately after each transition, without waiting for a new edge. */
+    if (conn->state == CONN_STATE_SOCKS5_AUTH) {
+        handle_socks5_auth(conn, ctx);
     }
-
-    /* Handle proxy data for connections in proxying state */
+    if (conn->state == CONN_STATE_SOCKS5_REQ) {
+        handle_socks5_req(conn, ctx);
+        return;
+    }
+    if (conn->state == CONN_STATE_SOCKS5_UDP) {
+        handle_udp_proxying(conn, ctx, events);
+        return;
+    }
+    if (conn->state == CONN_STATE_CONNECTING) {
+        handle_connecting(conn, ctx, events);
+    }
+    if (conn->state == CONN_STATE_HANDSHAKING) {
+        handle_handshaking(conn, ctx);
+    }
     if (conn->state == CONN_STATE_PROXYING) {
-        handle_proxying(conn, ctx, events);
+        if (conn->peer->state == CONN_STATE_SOCKS5_UDP) {
+            handle_udp_proxying(conn->peer, ctx, events);
+        } else {
+            connection_relay(conn, ctx);
+        }
     }
 }

@@ -1,6 +1,7 @@
 #include "trojan.h"
 #include <stdlib.h>
 #include <fcntl.h>
+#include <openssl/err.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -33,7 +34,9 @@ void connection_free(connection_t *conn)
     }
 
     if (conn->ssl) {
-        SSL_shutdown(conn->ssl);
+        if (SSL_is_init_finished(conn->ssl)) {
+            SSL_shutdown(conn->ssl);
+        }
         SSL_free(conn->ssl);
     }
 
@@ -55,11 +58,24 @@ int connection_set_nonblocking(int fd)
 
 void connection_close(connection_t *conn, server_context_t *ctx)
 {
-    if (!conn) {
+    if (!conn || conn->state == CONN_STATE_CLOSING) {
         return;
     }
-
+    conn->state = CONN_STATE_CLOSING;
     epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
+    if (conn->fd == ctx->listen_fd) {
+        ctx->listen_fd = -1;
+    }
+    if (conn->prev) {
+        conn->prev->next = conn->next;
+    } else {
+        ctx->connections = conn->next;
+    }
+    if (conn->next) {
+        conn->next->prev = conn->prev;
+    }
+    conn->next = ctx->retired;
+    ctx->retired = conn;
 
     /* Close UDP socket if present (for SOCKS5 UDP ASSOCIATE) */
     if (conn->peer_fd >= 0) {
@@ -68,13 +84,51 @@ void connection_close(connection_t *conn, server_context_t *ctx)
         conn->peer_fd = -1;
     }
 
-    if (conn->peer && conn->peer->fd >= 0) {
-        epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->peer->fd, NULL);
-        connection_free(conn->peer);
-        conn->peer = NULL;
+    connection_t *peer = conn->peer;
+    conn->peer = NULL;
+    if (peer) {
+        peer->peer = NULL;
+        connection_close(peer, ctx);
     }
+}
 
-    connection_free(conn);
+/* Drain one direction to EAGAIN. Never change a pending SSL_write buffer.
+ * A writable event on dst resumes the paused read on src. */
+static int relay_direction(connection_t *src, connection_t *dst)
+{
+    buffer_t *out = &dst->tx_buf;
+    for (;;) {
+        if (buffer_avail_read(out)) {
+            int n = dst->ssl ? buffer_write_to_ssl(out, dst->ssl)
+                             : buffer_write_to_socket(out, dst->fd);
+            if (n < 0 || buffer_avail_read(out)) {
+                return n;
+            }
+            buffer_compact(out);
+        }
+        /* A SOCKS5 request can be followed by application bytes in the same read. */
+        size_t pending = buffer_avail_read(&src->rx_buf);
+        if (pending) {
+            memcpy(buffer_write_ptr(out), buffer_read_ptr(&src->rx_buf), pending);
+            buffer_advance_write(out, pending);
+            buffer_advance_read(&src->rx_buf, pending);
+            buffer_compact(&src->rx_buf);
+            continue;
+        }
+        int n = src->ssl ? buffer_read_from_ssl(out, src->ssl)
+                         : buffer_read_from_socket(out, src->fd);
+        if (n <= 0) {
+            return n;
+        }
+    }
+}
+
+void connection_relay(connection_t *conn, server_context_t *ctx)
+{
+    connection_t *peer = conn->peer;
+    if (!peer || relay_direction(peer, conn) < 0 || relay_direction(conn, peer) < 0) {
+        connection_close(conn, ctx);
+    }
 }
 
 /* Create listening socket */
@@ -129,7 +183,7 @@ int buffer_read_from_socket(buffer_t *buf, int fd)
             buffer_advance_write(buf, n);
             total_read += n;
         } else if (n == 0) {
-            return -1;
+            return total_read ? total_read : -1;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
@@ -179,6 +233,7 @@ int buffer_read_from_ssl(buffer_t *buf, SSL *ssl)
             }
         }
         
+        ERR_clear_error();
         int n = SSL_read(ssl, buffer_write_ptr(buf), (int)buffer_avail_write(buf));
         if (n > 0) {
             buffer_advance_write(buf, n);
@@ -188,7 +243,7 @@ int buffer_read_from_ssl(buffer_t *buf, SSL *ssl)
             if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
                 break;
             }
-            return -1;
+            return total_read ? total_read : -1;
         }
     }
     
@@ -200,6 +255,7 @@ int buffer_write_to_ssl(buffer_t *buf, SSL *ssl)
     int total_written = 0;
     
     while (buffer_avail_read(buf) > 0) {
+        ERR_clear_error();
         int n = SSL_write(ssl, buffer_read_ptr(buf), (int)buffer_avail_read(buf));
         if (n > 0) {
             buffer_advance_read(buf, n);

@@ -12,8 +12,8 @@
 
 int socks5_parse_request(const uint8_t *data, size_t len, char *addr, uint16_t *port, size_t *consumed, uint8_t *cmd)
 {
-    if (len < 10)
-        return -1;
+    if (len < 5)
+        return 1;
 
     if (data[0] != SOCKS5_VERSION)
         return -1;
@@ -30,27 +30,24 @@ int socks5_parse_request(const uint8_t *data, size_t len, char *addr, uint16_t *
 
     switch (atyp) {
         case SOCKS5_ATYP_IPV4:
-            if (len < 10) return -1;
+            if (len < 10) return 1;
             snprintf(addr, 256, "%d.%d.%d.%d", data[4], data[5], data[6], data[7]);
-            *port = ntohs(*(uint16_t *)(data + 8));
             header_len = 10;
             break;
 
         case SOCKS5_ATYP_DOMAIN:
             addr_len = data[4];
-            if (len < 5 + addr_len + 2) return -1;
+            if (len < 5 + addr_len + 2) return 1;
             memcpy(addr, data + 5, addr_len);
             addr[addr_len] = '\0';
-            *port = ntohs(*(uint16_t *)(data + 5 + addr_len));
             header_len = 5 + addr_len + 2;
             break;
 
         case SOCKS5_ATYP_IPV6:
-            if (len < 22) return -1;
+            if (len < 22) return 1;
             snprintf(addr, 256, "%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x",
                      data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
                      data[12], data[13], data[14], data[15], data[16], data[17], data[18], data[19]);
-            *port = ntohs(*(uint16_t *)(data + 20));
             header_len = 22;
             break;
 
@@ -58,12 +55,15 @@ int socks5_parse_request(const uint8_t *data, size_t len, char *addr, uint16_t *
             return -1;
     }
 
+    *port = (data[header_len - 2] << 8) | data[header_len - 1];
     *consumed = header_len;
     return 0;
 }
 
 int socks5_build_response(uint8_t *buf, uint8_t rep, const char *addr, uint16_t port)
 {
+    (void)addr;
+    (void)port;
     buf[0] = SOCKS5_VERSION;
     buf[1] = rep;
     buf[2] = 0x00;

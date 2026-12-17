@@ -2,7 +2,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
 #include "sjson.h"
+#pragma GCC diagnostic pop
 #include "trojan.h"
 
 static void config_set_defaults(config_t *config)

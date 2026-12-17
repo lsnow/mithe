@@ -11,8 +11,7 @@ project('trojan', 'c',
 
 # Compiler flags
 c_args = [
-    '-D_GNU_SOURCE',
-    '-O2'
+    '-D_GNU_SOURCE'
 ]
 
 # Dependencies
@@ -20,21 +19,7 @@ openssl_dep = dependency('openssl', version : '>=1.1.0')
 threads_dep = dependency('threads')
 
 # Source files
-sources = files(
-    'main.c',
-    'client.c',
-    'client_pool.c',
-    'config.c',
-    'connection.c',
-    'crypto.c',
-    'epoll_loop.c',
-    'log.c',
-    'server.c',
-    'server_session.c',
-    'socks5.c',
-    'trojan_proto.c',
-    'udp_packet.c',
-)
+sources = import('fs').read('sources.txt').strip().split()
 
 # Include directories
 inc_dirs = include_directories('.')
@@ -48,6 +33,14 @@ trojan_exe = executable('trojan',
     install : true,
     install_dir : get_option('bindir')
 )
+
+foreach mode : ['client', 'server']
+    test(mode + ' config', trojan_exe, args : ['-t', '-c', files(mode + '.json.example')[0]])
+endforeach
+python = find_program('python3', required : false)
+if python.found() and find_program('openssl', required : false).found()
+    test('TCP loopback', python, args : [files('tests/loopback.py')[0], trojan_exe])
+endif
 
 # Install configuration examples
 install_data('client.json.example',

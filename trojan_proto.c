@@ -13,14 +13,16 @@ int trojan_parse_header(const uint8_t *data,
     char expected_hash[57];
     sha224_hash((const uint8_t *)password, strlen(password), expected_hash);
 
-    if (len < 56 + 2)
-        return -1;
-
-    char received_hash[57];
-    memcpy(received_hash, data, 56);
-    received_hash[56] = '\0';
-
-    if (strcmp(received_hash, expected_hash) != 0)
+    if (len < 56 + 2) {
+        /* Wait for a full credential before comparing it. */
+        for (size_t i = 0; i < len && i < 56; i++) {
+            if (!(data[i] >= '0' && data[i] <= '9') && !(data[i] >= 'a' && data[i] <= 'f')) {
+                return -1;
+            }
+        }
+        return 1;
+    }
+    if (CRYPTO_memcmp(data, expected_hash, 56) != 0)
         return -1;
 
     size_t pos = 56;
@@ -30,7 +32,7 @@ int trojan_parse_header(const uint8_t *data,
     pos += 2;
 
     if (len < pos + 5)
-        return -1;
+        return 1;
 
     uint8_t cmd = data[pos];
     pos++;
@@ -45,7 +47,7 @@ int trojan_parse_header(const uint8_t *data,
     switch (atyp) {
         case 0x01: // IPv4
             if (len < pos + 4 + 2)
-                return -1;
+                return 1;
             snprintf(addr, 256, "%d.%d.%d.%d", data[pos], data[pos+1], data[pos+2], data[pos+3]);
             pos += 4;
             break;
@@ -54,7 +56,7 @@ int trojan_parse_header(const uint8_t *data,
             addr_len = data[pos];
             pos++;
             if (len < pos + addr_len + 2)
-                return -1;
+                return 1;
             memcpy(addr, data + pos, addr_len);
             addr[addr_len] = '\0';
             pos += addr_len;
@@ -62,7 +64,7 @@ int trojan_parse_header(const uint8_t *data,
 
         case 0x04: // IPv6
             if (len < pos + 16 + 2)
-                return -1;
+                return 1;
             snprintf(addr, 256, "%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x",
                      data[pos], data[pos+1], data[pos+2], data[pos+3],
                      data[pos+4], data[pos+5], data[pos+6], data[pos+7],
@@ -75,11 +77,11 @@ int trojan_parse_header(const uint8_t *data,
             return -1;
     }
 
-    *port = ntohs(*(uint16_t *)(data + pos));
+    *port = (data[pos] << 8) | data[pos + 1];
     pos += 2;
 
     if (len < pos + 2)
-        return -1;
+        return 1;
 
     if (data[pos] != '\r' || data[pos + 1] != '\n')
         return -1;

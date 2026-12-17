@@ -6,11 +6,10 @@
 #include "trojan.h"
 
 static server_context_t server_ctx;
-static volatile int running = 1;
 
 void signal_handler(int sig)
 {
-    running = 0;
+    (void)sig;
     server_ctx.running = false;
 }
 
@@ -66,6 +65,7 @@ int main(int argc, char *argv[])
     }
 
     // Setup signal handlers
+    signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
 
@@ -90,6 +90,7 @@ int main(int argc, char *argv[])
     if (ret < 0) {
         LOG_FATAL("Failed to initialize");
         epoll_loop_cleanup(&server_ctx);
+        SSL_CTX_free(server_ctx.ssl_ctx);
         return 1;
     }
 

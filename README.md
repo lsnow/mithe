@@ -40,6 +40,29 @@ make
 sudo make install
 ```
 
+### Build checks and loopback tests
+
+Both builds read `sources.txt`. The default executable uses the standard TCP path;
+`client_pool.c`, `server_session.c` and `udp_relay.c` are experimental and are not
+linked. `pool_size` does not activate the pool in this build. UDP forwarding is
+not covered by the TCP milestone.
+
+```bash
+make test
+make MODE=debug SANITIZE=address,undefined test
+
+meson setup build-debug --buildtype=debug -Db_sanitize=address,undefined
+meson test -C build-debug --print-errorlogs
+
+# Optional longer run: 1000 connections, 100 MiB each way on the first
+LOOPBACK_CONNECTIONS=1000 LOOPBACK_BLOCKS=1600 python3 tests/loopback.py ./trojan
+```
+
+The loopback test requires Python 3, Linux `/proc`, and an OpenSSL CLI supporting
+`req -addext`. It generates a temporary certificate, deliberately rejects two
+invalid TLS identities, checks byte-for-byte transfers, and checks descriptor
+cleanup. Meson registers the loopback test when Python and OpenSSL are available.
+
 ### Dependencies
 
 - GCC or compatible C compiler
