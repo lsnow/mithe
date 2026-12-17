@@ -83,12 +83,13 @@ int udp_start(server_context_t *ctx, connection_t *tls)
     ctx->udp_sessions++;
     s->sockets[0] = s->sockets[1] = -1;
     tls->state = CONN_STATE_UDP_TUNNEL;
-    tls->activity_ms = monotonic_ms();
+    connection_start_timer(ctx, tls);
     if (tls->type == CONN_TYPE_SERVER) {
         /* The first datagrams may share the record containing the request. */
-        s->used = buffer_avail_read(&tls->rx_buf);
-        memcpy(s->input, buffer_read_ptr(&tls->rx_buf), s->used);
-        buffer_advance_read(&tls->rx_buf, s->used);
+        s->used = buffer_avail_read(&tls->tx_buf);
+        memcpy(s->input, buffer_read_ptr(&tls->tx_buf), s->used);
+        buffer_advance_read(&tls->tx_buf, s->used);
+        buffer_compact(&tls->tx_buf);
         return 0;
     }
 
@@ -184,6 +185,7 @@ static int read_tunnel(server_context_t *ctx, connection_t *tls)
                 break;
             }
             tls->activity_ms = monotonic_ms();
+            ctx->udp_frames_in++;
             if (tls->type == CONN_TYPE_SERVER && p.domain[0]) {
                 rc = udp_lookup(ctx, tls, p.domain, &p.endpoint);
                 if (rc == 0) {
@@ -247,7 +249,7 @@ static int flush_frame(connection_t *tls)
     return 0;
 }
 
-static int drain_datagrams(connection_t *tls)
+static int drain_datagrams(server_context_t *ctx, connection_t *tls)
 {
     struct udp_session *s = tls->udp;
     int rc = flush_frame(tls);
@@ -283,6 +285,7 @@ static int drain_datagrams(connection_t *tls)
             }
             tls->activity_ms = monotonic_ms();
             s->queued = udp_encode(s->output, false, &p);
+            ctx->udp_frames_out++;
             rc = flush_frame(tls);
             if (rc) {
                 return rc;
@@ -304,7 +307,7 @@ void udp_process(server_context_t *ctx, connection_t *tls)
             return;
         }
     }
-    if (read_tunnel(ctx, tls) < 0 || drain_datagrams(tls) < 0) {
+    if (read_tunnel(ctx, tls) < 0 || drain_datagrams(ctx, tls) < 0) {
         connection_close(tls, ctx);
     }
 }

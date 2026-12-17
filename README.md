@@ -67,6 +67,33 @@ It also checks `localhost` and IPv6 loopback (when available). The separate
 address retries, cache expiry, and slow queries without external DNS. This
 substitution is never linked into the installed binary.
 
+### Loopback benchmark and live statistics
+
+Build a release binary, then run on an otherwise idle Linux host:
+
+```bash
+python3 -B tests/benchmark.py ./trojan --connections 256 --samples 2000 --mib 512
+python3 -B tests/benchmark.py ./trojan --connections 1000 --soak 60
+```
+
+The benchmark opens tunnels sequentially and holds them concurrently. It measures
+64-byte round trips across those tunnels, then transfers and verifies the given
+number of MiB in each direction on **one** tunnel. `--soak` adds round-robin
+echo traffic for the requested seconds. The JSON reports client/server RSS in
+KiB, their combined growth from a warmed-up baseline, and latency in microseconds.
+RSS includes shared mappings, not kernel socket buffers. The Python driver needs
+at least two descriptors per tunnel and access to `/proc/<pid>/smaps_rollup`.
+The test fails on mismatched data or if proxy fd counts do not return to baseline.
+Compare repeated runs on the same host; these are not WAN throughput estimates.
+
+Send `kill -USR1 <pid>` to print one aggregate line to stderr without stopping
+that process. `active` and `udp` are current inbound connections and UDP sessions.
+`accepted` and `rejected` count admitted connections and connection-limit refusals;
+`timeouts` and `sweeps` count timer expirations and full list scans. `tcp_up` and
+`tcp_down` are payload bytes read toward the outbound and inbound sockets,
+respectively. `udp_in` and `udp_out` count decoded and queued tunnel frames,
+not confirmed delivery. Counters accumulate per process until restart.
+
 ### Dependencies
 
 - GCC or compatible C compiler
@@ -177,7 +204,8 @@ are rejected. Each process caches up to 64 names and allows at most 128 pending
 queries. Expired results are discarded; a running system `getaddrinfo()` call
 can still occupy a worker and delay process shutdown until it returns.
 
-The event loop checks deadlines every 250 ms using a monotonic clock. A TCP
+The event loop checks a monotonic deadline every 250 ms. It skips the full
+connection scan until the earliest possible expiry. A TCP
 half-close drains pending bytes and ends only that direction; the reverse path
 remains available until its own EOF, a transport error, or idle expiry. UDP
 sessions are not subject to the TCP idle timeout.
@@ -262,7 +290,7 @@ This implementation follows the [Trojan Protocol](https://trojan-gfw.github.io/t
 ## Architecture
 
 - **epoll Loop**: One event loop owns connections; DNS workers exchange messages over a Unix socket pair.
-- **Connection Management**: Linked list of connection structures
+- **Connection Management**: Each endpoint reuses one 16 KiB buffer for negotiation and outgoing data. A TCP pair uses two such buffers per process.
 - **SSL Handling**: Non-blocking OpenSSL I/O using socket BIOs
 - **SOCKS5**: Built-in SOCKS5 proxy support on client side
 

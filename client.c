@@ -8,6 +8,8 @@
 #include "trojan.h"
 #include "udp.h"
 
+/* Bound pipelined bytes so they fit alongside the Trojan header. */
+#define SOCKS5_READ_LIMIT 512
 #define SOCKS5_CMD_CONNECT 0x01
 #define SOCKS5_CMD_UDP_ASSOCIATE 0x03
 
@@ -55,8 +57,8 @@ void client_handle_accept(server_context_t *ctx)
 
 static void handle_socks5_auth(connection_t *conn, server_context_t *ctx)
 {
-    buffer_t *in = &conn->rx_buf;
-    if (buffer_read_from_socket(in, conn->fd) < 0) {
+    buffer_t *in = &conn->tx_buf;
+    if (buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT, NULL) < 0) {
         connection_close(conn, ctx);
         return;
     }
@@ -102,8 +104,8 @@ static int setup_tls(connection_t *remote, server_context_t *ctx)
 
 static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
 {
-    buffer_t *in = &conn->rx_buf;
-    if (buffer_read_from_socket(in, conn->fd) < 0) {
+    buffer_t *in = &conn->tx_buf;
+    if (buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT, NULL) < 0) {
         connection_close(conn, ctx);
         return;
     }
@@ -120,7 +122,10 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
     }
     conn->state = cmd == SOCKS5_CMD_UDP_ASSOCIATE ? CONN_STATE_SOCKS5_UDP : CONN_STATE_INIT;
     buffer_advance_read(in, consumed);
-    buffer_compact(in);
+    if (cmd == SOCKS5_CMD_UDP_ASSOCIATE && buffer_avail_read(in)) {
+        connection_close(conn, ctx);
+        return;
+    }
     connection_t *remote = connection_new(-1, CONN_TYPE_CLIENT);
     if (!remote) {
         connection_close(conn, ctx);
@@ -160,10 +165,22 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
         }
         return;
     }
+    /* Transfer any pipelined bytes once, after the request but before relay. */
+    size_t early = buffer_avail_read(&local->tx_buf);
+    if (early > buffer_avail_write(&conn->tx_buf)) {
+        connection_close(conn, ctx);
+        return;
+    }
+    memcpy(buffer_write_ptr(&conn->tx_buf), buffer_read_ptr(&local->tx_buf), early);
+    buffer_advance_write(&conn->tx_buf, early);
+    ctx->upstream_bytes += early;
+    buffer_advance_read(&local->tx_buf, early);
+    buffer_compact(&local->tx_buf);
     len = socks5_build_response(buffer_write_ptr(&local->tx_buf), 0, NULL, 0);
     buffer_advance_write(&local->tx_buf, len);
     conn->state = local->state = CONN_STATE_PROXYING;
-    conn->activity_ms = local->activity_ms = monotonic_ms();
+    connection_start_timer(ctx, conn);
+    local->activity_ms = conn->activity_ms;
 }
 
 void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events)
@@ -172,17 +189,21 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         connection_close(conn, ctx);
         return;
     }
+    bool starting = conn->state != CONN_STATE_PROXYING;
     /* ET: advance immediately after each transition, without waiting for a new edge. */
     if (conn->state == CONN_STATE_SOCKS5_AUTH) {
         handle_socks5_auth(conn, ctx);
     }
     if (conn->state == CONN_STATE_SOCKS5_REQ) {
         handle_socks5_req(conn, ctx);
+        if (conn->state == CONN_STATE_SOCKS5_UDP && (events & EPOLLRDHUP)) {
+            connection_close(conn, ctx);
+        }
+        return;
     }
     if (conn->state == CONN_STATE_SOCKS5_UDP) {
         /* The TCP control channel carries no further SOCKS5 data. */
-        if ((events & EPOLLRDHUP) || buffer_avail_read(&conn->rx_buf) ||
-            buffer_read_from_socket(&conn->rx_buf, conn->fd) != 0 ||
+        if ((events & (EPOLLRDHUP | EPOLLIN)) ||
             buffer_write_to_socket(&conn->tx_buf, conn->fd) < 0) {
             connection_close(conn, ctx);
         }
@@ -194,12 +215,12 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
             return;
         }
         conn->state = CONN_STATE_HANDSHAKING;
-        conn->activity_ms = monotonic_ms();
+        connection_start_timer(ctx, conn);
     }
     if (conn->state == CONN_STATE_HANDSHAKING) {
         handle_handshaking(conn, ctx);
     }
     if (conn->state == CONN_STATE_PROXYING) {
-        connection_relay(conn, ctx);
+        connection_relay(conn, ctx, starting);
     }
 }

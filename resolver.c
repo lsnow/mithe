@@ -125,6 +125,7 @@ int resolver_init(server_context_t *ctx)
     sigemptyset(&blocked);
     sigaddset(&blocked, SIGINT);
     sigaddset(&blocked, SIGTERM);
+    sigaddset(&blocked, SIGUSR1);
     if (pthread_sigmask(SIG_BLOCK, &blocked, &saved)) {
         resolver_cleanup(ctx);
         return -1;
@@ -221,6 +222,7 @@ static int lookup(server_context_t *ctx, connection_t *conn, const char *host, u
     }
     if (ctx->config->dns_timeout) {
         d->query.deadline = now + (int64_t)ctx->config->dns_timeout * 1000;
+        schedule_expiry(ctx, d->query.deadline);
     }
     for (unsigned i = 0; i < DNS_PENDING; i++) {
         uint64_t id = ++r->serial;
@@ -267,8 +269,11 @@ void udp_check_dns(server_context_t *ctx, connection_t *tls, int64_t now)
 {
     int64_t deadline = tls->dial->query.deadline;
     if (deadline && now >= deadline) {
+        ctx->timeouts++;
         dial_cancel(ctx, tls);
         udp_lookup_done(ctx, tls, NULL);
+    } else {
+        schedule_expiry(ctx, deadline);
     }
 }
 

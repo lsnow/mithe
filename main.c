@@ -9,7 +9,10 @@ static server_context_t server_ctx;
 
 static void signal_handler(int sig)
 {
-    (void)sig;
+    if (sig == SIGUSR1) {
+        server_ctx.stats_requested = 1;
+        return;
+    }
     server_ctx.running = server_ctx.running > 0 ? 0 : -1;
 }
 
@@ -72,6 +75,7 @@ int main(int argc, char *argv[])
         goto cleanup;
     }
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGUSR1, signal_handler);
 
     // Initialize epoll
     if (epoll_loop_init(&server_ctx) < 0) {

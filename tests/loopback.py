@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import select
+import signal
 import ssl
 import os
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ import tempfile
 import time
 
 HOST = '127.0.0.1'
-BINARY = Path(sys.argv[1]).resolve()
+BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else './trojan').resolve()
 
 
 def receive(sock, length):
@@ -28,7 +29,8 @@ def receive(sock, length):
 
 
 @contextmanager
-def proxy(directory, mode, tls, remote=443, listen=HOST, upstream=HOST, passwords=None, **options):
+def proxy(directory, mode, tls, remote=443, listen=HOST, upstream=HOST, passwords=None,
+          binary=BINARY, stderr=None, **options):
     with socket.socket(socket.AF_INET6 if ':' in listen else socket.AF_INET) as reserve:
         reserve.bind((listen, 0))
         port = reserve.getsockname()[1]
@@ -37,7 +39,7 @@ def proxy(directory, mode, tls, remote=443, listen=HOST, upstream=HOST, password
                   ssl=tls, pool_size=1, log_level=2, **options)
     path = directory / (mode + '.json')
     path.write_text(json.dumps(config))
-    proc = subprocess.Popen([BINARY, '-c', path])
+    proc = subprocess.Popen([binary, '-c', path], stderr=stderr)
     try:
         deadline = time.monotonic() + 4
         while proc.poll() is None and time.monotonic() < deadline:
@@ -357,6 +359,44 @@ def certificate(directory):
     return cert, key
 
 
+def check_backpressure(client, target):
+    # Delay the receivers so each direction must resume after a blocked write.
+    data = os.urandom(8 * 1024 * 1024)
+    with tunnel(client, target) as (sock, dest), ThreadPoolExecutor(max_workers=4) as pool:
+        writers = [pool.submit(s.sendall, data) for s in (sock, dest)]
+        time.sleep(.1)
+        readers = [pool.submit(receive, s, len(data)) for s in (sock, dest)]
+        for task in writers:
+            task.result(timeout=6)
+        for task in readers:
+            assert task.result(timeout=6) == data
+
+
+def check_relay_stats(directory, target, cert, server):
+    # Cross both the SOCKS5 read limit and several TLS record boundaries.
+    early = os.urandom(65537)
+    with tempfile.TemporaryFile() as log, proxy(directory, 'client', dict(cert=cert, sni='localhost'),
+                                               server, stderr=log) as (client, proc):
+        with socket.create_connection((HOST, client), timeout=4) as sock:
+            request(sock, target.getsockname()[1], early)
+            assert receive(sock, 10)[:2] == b'\x05\x00'
+            with target.accept()[0] as dest:
+                dest.settimeout(4)
+                assert receive(dest, len(early)) == early
+                dest.sendall(b'reply')
+                assert receive(sock, 5) == b'reply'
+                proc.send_signal(signal.SIGUSR1)
+                for _ in range(100):
+                    report = os.pread(log.fileno(), 4096, 0)
+                    if b'stats active=' in report:
+                        break
+                    time.sleep(.01)
+                assert b'stats active=1 udp=0' in report, report
+                assert b'tcp_up=65537 tcp_down=5' in report, report
+                sock.sendall(b'still open')
+                assert receive(dest, 10) == b'still open'
+
+
 def run(directory, target):
     cert, key = certificate(directory)
     if '--udp' in sys.argv:
@@ -368,6 +408,7 @@ def run(directory, target):
     check_addresses(directory, target, cert, key)
     port = target.getsockname()[1]
     with proxy(directory, 'server', dict(cert=cert, key=key)) as (server, sp):
+        check_relay_stats(directory, target, cert, server)
         for tls in [dict(cert=cert, sni='wrong.invalid'), dict(sni='localhost')]:
             with proxy(directory, 'client', tls, server) as (client, _):
                 with socket.create_connection((HOST, client), timeout=3) as sock:
@@ -376,6 +417,7 @@ def run(directory, target):
         with proxy(directory, 'client', dict(cert=cert, sni='localhost'), server) as (client, cp):
             baseline = [fd_count(p) for p in (sp, cp)]
             check_half_close(client, target)
+            check_backpressure(client, target)
             check_http(client, target, cert, key)
             payload = os.urandom(65536)
             for i in range(int(os.getenv('LOOPBACK_CONNECTIONS', '8'))):

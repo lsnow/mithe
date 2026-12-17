@@ -1,6 +1,8 @@
 #include <sys/epoll.h>
 #include <unistd.h>
 #include <time.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <netinet/tcp.h>
 #include <errno.h>
 #include "trojan.h"
@@ -13,6 +15,49 @@ int64_t monotonic_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int timeout_seconds(const config_t *cfg, conn_state_t state)
+{
+    switch (state) {
+        case CONN_STATE_RESOLVING: return cfg->dns_timeout;
+        case CONN_STATE_CONNECTING: return cfg->connect_timeout;
+        case CONN_STATE_SOCKS5_AUTH:
+        case CONN_STATE_SOCKS5_REQ:
+        case CONN_STATE_HANDSHAKING:
+        case CONN_STATE_TROJAN_HEADER: return cfg->handshake_timeout;
+        case CONN_STATE_UDP_TUNNEL: return cfg->udp_timeout;
+        case CONN_STATE_PROXYING: return cfg->idle_timeout;
+        default: return 0;
+    }
+}
+
+/* A lower bound, not a per-packet timer queue. Activity can only postpone an
+ * existing deadline. New connections and state transitions may move it up. */
+void schedule_expiry(server_context_t *ctx, int64_t deadline)
+{
+    if (deadline && (!ctx->next_expiry_ms || deadline < ctx->next_expiry_ms)) {
+        ctx->next_expiry_ms = deadline;
+    }
+}
+
+void connection_start_timer(server_context_t *ctx, connection_t *conn)
+{
+    conn->activity_ms = monotonic_ms();
+    int seconds = timeout_seconds(ctx->config, conn->state);
+    if (seconds) {
+        schedule_expiry(ctx, conn->activity_ms + (int64_t)seconds * 1000);
+    }
+}
+
+static void print_stats(const server_context_t *ctx)
+{
+    fprintf(stderr, "stats active=%d udp=%d accepted=%" PRIu64 " rejected=%" PRIu64
+            " timeouts=%" PRIu64 " sweeps=%" PRIu64 " tcp_up=%" PRIu64 " tcp_down=%" PRIu64
+            " udp_in=%" PRIu64 " udp_out=%" PRIu64 "\n",
+            ctx->active_connections, ctx->udp_sessions, ctx->accepted, ctx->rejected,
+            ctx->timeouts, ctx->sweeps, ctx->upstream_bytes, ctx->downstream_bytes,
+            ctx->udp_frames_in, ctx->udp_frames_out);
 }
 
 int epoll_loop_init(server_context_t *ctx)
@@ -54,6 +99,7 @@ int accept_inbound(server_context_t *ctx, struct sockaddr *addr, socklen_t *len)
         return -1;
     }
     if (ctx->active_connections >= ctx->config->max_connections) {
+        ctx->rejected++;
         close(fd);
         return -1;
     }
@@ -64,6 +110,7 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
 {
     if (conn->inbound) {
         ctx->active_connections++;
+        ctx->accepted++;
     } else if (conn->fd >= 0 && conn->fd == ctx->listen_fd) {
         ctx->listener = conn;
     }
@@ -73,7 +120,7 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
     }
     ctx->connections = conn;
     if (conn->fd < 0) {
-        conn->activity_ms = monotonic_ms();
+        connection_start_timer(ctx, conn);
         return 0; /* Tracked during DNS resolution, no socket yet. */
     }
     return connection_watch(ctx, conn, events);
@@ -82,7 +129,7 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
 int connection_watch(server_context_t *ctx, connection_t *conn, uint32_t events)
 {
     if (conn->fd != ctx->listen_fd) {
-        conn->activity_ms = monotonic_ms();
+        connection_start_timer(ctx, conn);
         events |= EPOLLRDHUP;
         int no_delay = ctx->config->tcp.no_delay;
         int keep_alive = ctx->config->tcp.keep_alive;
@@ -112,33 +159,15 @@ static void release_retired(server_context_t *ctx)
 
 static void expire_connections(server_context_t *ctx, int64_t now)
 {
+    ctx->sweeps++;
+    ctx->next_expiry_ms = 0;
     connection_t *next;
     for (connection_t *conn = ctx->connections; conn; conn = next) {
         next = conn->next;
-        int seconds;
-        switch (conn->state) {
-            case CONN_STATE_RESOLVING:
-                seconds = ctx->config->dns_timeout;
-                break;
-            case CONN_STATE_CONNECTING:
-                seconds = ctx->config->connect_timeout;
-                break;
-            case CONN_STATE_SOCKS5_AUTH:
-            case CONN_STATE_SOCKS5_REQ:
-            case CONN_STATE_HANDSHAKING:
-            case CONN_STATE_TROJAN_HEADER:
-                seconds = ctx->config->handshake_timeout;
-                break;
-            case CONN_STATE_UDP_TUNNEL:
-                seconds = ctx->config->udp_timeout;
-                break;
-            case CONN_STATE_PROXYING:
-                seconds = ctx->config->idle_timeout;
-                break;
-            default:
-                continue; /* Listener or endpoint waiting on its connecting peer. */
-        }
-        if (seconds && now - conn->activity_ms >= (int64_t)seconds * 1000) {
+        int seconds = timeout_seconds(ctx->config, conn->state);
+        int64_t deadline = conn->activity_ms + (int64_t)seconds * 1000;
+        if (seconds && now >= deadline) {
+            ctx->timeouts++;
             /* Closing a pair unlinks both endpoints and reuses their next fields. */
             if (next && next == conn->peer) {
                 next = next->next;
@@ -148,8 +177,13 @@ static void expire_connections(server_context_t *ctx, int64_t now)
             } else {
                 connection_close(conn, ctx);
             }
-        } else if (conn->state == CONN_STATE_UDP_TUNNEL && conn->dial) {
-            udp_check_dns(ctx, conn, now);
+        } else {
+            if (seconds) {
+                schedule_expiry(ctx, deadline);
+            }
+            if (conn->state == CONN_STATE_UDP_TUNNEL && conn->dial) {
+                udp_check_dns(ctx, conn, now);
+            }
         }
     }
 }
@@ -160,6 +194,10 @@ void epoll_loop_run(server_context_t *ctx)
     int64_t sweep = monotonic_ms() + SWEEP_MS;
     int64_t deadline = 0;
     while (ctx->running >= 0) {
+        if (ctx->stats_requested) {
+            ctx->stats_requested = 0;
+            print_stats(ctx);
+        }
         if (!ctx->running && ctx->listener) {
             deadline = monotonic_ms() + (int64_t)ctx->config->shutdown_timeout * 1000;
             connection_close(ctx->listener, ctx);
@@ -225,7 +263,9 @@ void epoll_loop_run(server_context_t *ctx)
         }
         int64_t now = monotonic_ms();
         if (now >= sweep) {
-            expire_connections(ctx, now);
+            if (ctx->next_expiry_ms && now >= ctx->next_expiry_ms) {
+                expire_connections(ctx, now);
+            }
             sweep = now + SWEEP_MS;
         }
         release_retired(ctx);

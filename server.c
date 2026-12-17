@@ -45,8 +45,8 @@ void server_handle_accept(server_context_t *ctx)
 
 static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
 {
-    buffer_t *in = &conn->rx_buf;
-    if (buffer_read_from_ssl(in, conn->ssl) < 0) {
+    buffer_t *in = &conn->tx_buf;
+    if (buffer_read_from_ssl(in, conn->ssl, NULL) < 0) {
         connection_close(conn, ctx);
         return;
     }
@@ -81,6 +81,7 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
     conn->peer = dest;
     memcpy(buffer_write_ptr(&dest->tx_buf), buffer_read_ptr(in) + consumed, avail - consumed);
     buffer_advance_write(&dest->tx_buf, avail - consumed);
+    ctx->upstream_bytes += avail - consumed;
     buffer_advance_read(in, avail);
     buffer_compact(in);
     conn->state = CONN_STATE_INIT; /* Only the outgoing fd completes connect(). */
@@ -109,11 +110,13 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         handle_trojan_header(conn, ctx);
         return;
     }
-    if (conn->state == CONN_STATE_CONNECTING && (events & EPOLLOUT)) {
+    bool starting = conn->state == CONN_STATE_CONNECTING;
+    if (starting && (events & EPOLLOUT)) {
         conn->state = conn->peer->state = CONN_STATE_PROXYING;
-        conn->activity_ms = conn->peer->activity_ms = monotonic_ms();
+        connection_start_timer(ctx, conn);
+        conn->peer->activity_ms = conn->activity_ms;
     }
     if (conn->state == CONN_STATE_PROXYING) {
-        connection_relay(conn, ctx);
+        connection_relay(conn, ctx, starting);
     }
 }

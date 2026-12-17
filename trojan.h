@@ -111,11 +111,11 @@ typedef enum {
     CONN_TYPE_SERVER
 } conn_type_t;
 
-/* Double buffer for zero-copy I/O */
+/* One buffer per endpoint: handshake input, then outgoing relay data. */
 typedef struct {
-    uint8_t data[MAX_BUFFER_SIZE];
     size_t read_pos;
     size_t write_pos;
+    uint8_t data[MAX_BUFFER_SIZE];
 } buffer_t;
 
 static inline size_t buffer_avail_read(const buffer_t *buf)
@@ -176,14 +176,12 @@ typedef struct connection {
     struct udp_session *udp;
     struct connection *peer;
     
-    buffer_t rx_buf;
-    buffer_t tx_buf;
-    
     char dest_addr[256];
     uint16_t dest_port;
     
     struct connection *next;
     struct connection *prev;
+    buffer_t tx_buf;
 } connection_t;
 
 typedef struct {
@@ -198,6 +196,11 @@ typedef struct {
     int64_t accept_resume_ms;
     int active_connections;
     int udp_sessions;
+    int64_t next_expiry_ms;
+    uint64_t accepted, rejected, timeouts, sweeps;
+    uint64_t upstream_bytes, downstream_bytes;
+    uint64_t udp_frames_in, udp_frames_out;
+    volatile sig_atomic_t stats_requested;
     volatile sig_atomic_t running;
 } server_context_t;
 
@@ -269,7 +272,9 @@ void dial_retry(server_context_t *ctx, connection_t *conn);
 void dial_cancel(server_context_t *ctx, connection_t *conn);
 /* Registration takes ownership even on failure. */
 int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events);
-void connection_relay(connection_t *conn, server_context_t *ctx);
+void connection_relay(connection_t *conn, server_context_t *ctx, bool starting);
+void schedule_expiry(server_context_t *ctx, int64_t deadline);
+void connection_start_timer(server_context_t *ctx, connection_t *conn);
 
 /* Connection functions */
 connection_t *connection_new(int fd, conn_type_t type);
@@ -297,9 +302,9 @@ void server_cleanup_expired_sessions(void);
 /* Buffer I/O functions */
 /* Reads return bytes, 0 for would-block, BUFFER_EOF for clean EOF, -1 on error. */
 #define BUFFER_EOF (-2)
-int buffer_read_from_socket(buffer_t *buf, int fd);
+int buffer_read_from_socket(buffer_t *buf, int fd, size_t limit, bool *drained);
 int buffer_write_to_socket(buffer_t *buf, int fd);
-int buffer_read_from_ssl(buffer_t *buf, SSL *ssl);
+int buffer_read_from_ssl(buffer_t *buf, SSL *ssl, bool *drained);
 int buffer_write_to_ssl(buffer_t *buf, SSL *ssl);
 
 #endif

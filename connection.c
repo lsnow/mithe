@@ -1,6 +1,7 @@
 #include "trojan.h"
 #include "udp.h"
 #include <stdlib.h>
+#include <stddef.h>
 #include <fcntl.h>
 #include <openssl/err.h>
 #include <unistd.h>
@@ -14,11 +15,13 @@
 
 connection_t *connection_new(int fd, conn_type_t type)
 {
-    connection_t *conn = calloc(1, sizeof(connection_t));
+    connection_t *conn = malloc(sizeof(*conn));
     if (!conn) {
         return NULL;
     }
 
+    /* The payload is write-before-read. Do not fault in 16 KiB for idle sockets. */
+    memset(conn, 0, offsetof(connection_t, tx_buf.data));
     conn->fd = fd;
     conn->type = type;
     conn->state = CONN_STATE_INIT;
@@ -119,9 +122,10 @@ static int finish_write(connection_t *dst)
 
 /* Drain one direction to EAGAIN. Never change a pending SSL_write buffer.
  * A writable event on dst resumes the paused read on src. */
-static int relay_direction(connection_t *src, connection_t *dst)
+static int relay_direction(connection_t *src, connection_t *dst, server_context_t *ctx)
 {
     buffer_t *out = &dst->tx_buf;
+    bool drained = false;
     for (;;) {
         if (buffer_avail_read(out)) {
             int n = dst->ssl ? buffer_write_to_ssl(out, dst->ssl)
@@ -137,17 +141,11 @@ static int relay_direction(connection_t *src, connection_t *dst)
         if (src->read_eof) {
             return finish_write(dst);
         }
-        /* A SOCKS5 request can be followed by application bytes in the same read. */
-        size_t pending = buffer_avail_read(&src->rx_buf);
-        if (pending) {
-            memcpy(buffer_write_ptr(out), buffer_read_ptr(&src->rx_buf), pending);
-            buffer_advance_write(out, pending);
-            buffer_advance_read(&src->rx_buf, pending);
-            buffer_compact(&src->rx_buf);
-            continue;
+        if (drained) {
+            return 0; /* The last batch reached EAGAIN before the write. */
         }
-        int n = src->ssl ? buffer_read_from_ssl(out, src->ssl)
-                         : buffer_read_from_socket(out, src->fd);
+        int n = src->ssl ? buffer_read_from_ssl(out, src->ssl, &drained)
+                         : buffer_read_from_socket(out, src->fd, MAX_BUFFER_SIZE, &drained);
         if (n == BUFFER_EOF) {
             src->read_eof = true;
             return finish_write(dst);
@@ -155,14 +153,22 @@ static int relay_direction(connection_t *src, connection_t *dst)
         if (n <= 0) {
             return n;
         }
-        src->activity_ms = dst->activity_ms = monotonic_ms();
+        if (src->inbound) {
+            ctx->upstream_bytes += n;
+        } else {
+            ctx->downstream_bytes += n;
+        }
     }
 }
 
-void connection_relay(connection_t *conn, server_context_t *ctx)
+void connection_relay(connection_t *conn, server_context_t *ctx, bool starting)
 {
     connection_t *peer = conn->peer;
-    if (!peer || relay_direction(peer, conn) < 0 || relay_direction(conn, peer) < 0 ||
+    /* After startup, the peer's read edge drives the reverse path. Only resume
+     * it here if it was blocked on this socket's write or shutdown. */
+    if (!peer || ((starting || buffer_avail_read(&conn->tx_buf) || peer->read_eof) &&
+                  relay_direction(peer, conn, ctx) < 0) ||
+        relay_direction(conn, peer, ctx) < 0 ||
         (conn->write_closed && peer->write_closed)) {
         connection_close(conn, ctx);
     }
@@ -213,19 +219,14 @@ int create_listening_socket(const char *addr, uint16_t port, bool reuse_port)
 
 /* High-performance buffer I/O functions */
 
-int buffer_read_from_socket(buffer_t *buf, int fd)
+int buffer_read_from_socket(buffer_t *buf, int fd, size_t limit, bool *drained)
 {
+    if (limit > MAX_BUFFER_SIZE) {
+        return -1;
+    }
     int total_read = 0;
-    
-    while (1) {
-        if (buffer_avail_write(buf) == 0) {
-            buffer_compact(buf);
-            if (buffer_avail_write(buf) == 0) {
-                break;
-            }
-        }
-        
-        ssize_t n = recv(fd, buffer_write_ptr(buf), buffer_avail_write(buf), 0);
+    while (buf->write_pos < limit) {
+        ssize_t n = recv(fd, buffer_write_ptr(buf), limit - buf->write_pos, 0);
         if (n > 0) {
             buffer_advance_write(buf, n);
             total_read += n;
@@ -233,6 +234,7 @@ int buffer_read_from_socket(buffer_t *buf, int fd)
             return total_read ? total_read : BUFFER_EOF;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (drained) *drained = true;
                 break;
             }
             if (errno == EINTR) {
@@ -268,7 +270,7 @@ int buffer_write_to_socket(buffer_t *buf, int fd)
     return total_written;
 }
 
-int buffer_read_from_ssl(buffer_t *buf, SSL *ssl)
+int buffer_read_from_ssl(buffer_t *buf, SSL *ssl, bool *drained)
 {
     int total_read = 0;
     
@@ -288,6 +290,7 @@ int buffer_read_from_ssl(buffer_t *buf, SSL *ssl)
         } else {
             int err = SSL_get_error(ssl, n);
             if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                if (drained) *drained = true;
                 break;
             }
             if (err == SSL_ERROR_ZERO_RETURN) {
