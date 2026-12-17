@@ -1,4 +1,5 @@
 #include "trojan.h"
+#include "udp.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
@@ -190,15 +191,13 @@ void dial_retry(server_context_t *ctx, connection_t *conn)
     connection_close(conn, ctx);
 }
 
-void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port)
+/* 1: numeric or cached, 0: queued, -1: failed. */
+static int lookup(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port)
 {
     struct resolver *r = ctx->resolver;
-    conn->state = CONN_STATE_RESOLVING;
-    connection_register(ctx, conn, 0);
     struct dial *d = conn->dial = calloc(1, sizeof(*d));
     if (!d || !*host || strlen(host) >= sizeof(d->query.host)) {
-        connection_close(conn, ctx);
-        return;
+        return -1;
     }
     strcpy(d->query.host, host);
     d->port = port;
@@ -210,16 +209,14 @@ void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uin
     }
     if (addr->ss_family) {
         d->addresses.count = 1;
-        dial_retry(ctx, conn);
-        return;
+        return 1;
     }
     int64_t now = monotonic_ms();
     for (unsigned i = 0; i < DNS_CACHE; i++) {
         cache_entry_t *entry = &r->cache[i];
         if (entry->expires > now && !strcmp(entry->host, host)) {
             d->addresses = entry->addresses;
-            dial_retry(ctx, conn);
-            return;
+            return 1;
         }
     }
     if (ctx->config->dns_timeout) {
@@ -232,13 +229,47 @@ void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uin
             d->query.id = id;
             if (send(r->channel[0], &d->query, sizeof(d->query), MSG_DONTWAIT | MSG_NOSIGNAL)
                     == sizeof(d->query)) {
-                return;
+                return 0;
             }
             break;
         }
     }
     LOG_WARN("DNS queue full");
-    connection_close(conn, ctx);
+    return -1;
+}
+
+void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port)
+{
+    conn->state = CONN_STATE_RESOLVING;
+    connection_register(ctx, conn, 0);
+    int rc = lookup(ctx, conn, host, port);
+    if (rc < 0) {
+        connection_close(conn, ctx);
+    } else if (rc > 0) {
+        dial_retry(ctx, conn);
+    }
+}
+
+int udp_lookup(server_context_t *ctx, connection_t *tls, const char *name,
+               struct sockaddr_storage *result)
+{
+    int rc = lookup(ctx, tls, name, 0);
+    if (rc > 0) {
+        *result = tls->dial->addresses.addr[0];
+    }
+    if (rc != 0) {
+        dial_cancel(ctx, tls);
+    }
+    return rc;
+}
+
+void udp_check_dns(server_context_t *ctx, connection_t *tls, int64_t now)
+{
+    int64_t deadline = tls->dial->query.deadline;
+    if (deadline && now >= deadline) {
+        dial_cancel(ctx, tls);
+        udp_lookup_done(ctx, tls, NULL);
+    }
 }
 
 void resolver_dispatch(server_context_t *ctx)
@@ -256,7 +287,12 @@ void resolver_dispatch(server_context_t *ctx)
         int64_t now = monotonic_ms();
         if (!answer.addresses.count || (d->query.deadline && now >= d->query.deadline)) {
             LOG_WARN("DNS lookup failed or expired for %s", d->query.host);
-            connection_close(conn, ctx);
+            if (conn->state == CONN_STATE_UDP_TUNNEL) {
+                dial_cancel(ctx, conn);
+                udp_lookup_done(ctx, conn, NULL);
+            } else {
+                connection_close(conn, ctx);
+            }
             continue;
         }
         if (ctx->config->dns_cache_ttl) {
@@ -265,7 +301,12 @@ void resolver_dispatch(server_context_t *ctx)
             entry->expires = now + (int64_t)ctx->config->dns_cache_ttl * 1000;
             entry->addresses = answer.addresses;
         }
-        d->addresses = answer.addresses;
-        dial_retry(ctx, conn);
+        if (conn->state == CONN_STATE_UDP_TUNNEL) {
+            dial_cancel(ctx, conn);
+            udp_lookup_done(ctx, conn, &answer.addresses.addr[0]);
+        } else {
+            d->addresses = answer.addresses;
+            dial_retry(ctx, conn);
+        }
     }
 }

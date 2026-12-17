@@ -41,6 +41,7 @@ python = find_program('python3', required : false)
 if python.found() and find_program('openssl', required : false).found()
     loopback = files('tests/loopback.py')[0]
     test('TCP loopback', python, args : [loopback, trojan_exe])
+    test('UDP loopback and framing', python, args : [loopback, trojan_exe, '--udp'])
     dns_test = executable('test-dns', 'tests/mock_dns.c',
         objects : trojan_exe.extract_all_objects(recursive : true),
         c_args : c_args,

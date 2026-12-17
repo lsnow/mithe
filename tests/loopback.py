@@ -1,6 +1,8 @@
 """Run the real client and server over loopback, with a temporary TLS identity."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
+import select
 import ssl
 import os
 from contextlib import contextmanager
@@ -63,14 +65,7 @@ def request(sock, port, early=b'', host=HOST):
     sock.sendall(b'\x05\x01')
     sock.sendall(b'\x00')
     assert receive(sock, 2) == b'\x05\x00'
-    if ':' in host:
-        addr = b'\x04' + socket.inet_pton(socket.AF_INET6, host)
-    elif host == HOST:
-        addr = b'\x01' + socket.inet_aton(host)
-    else:
-        name = host.encode('ascii')
-        addr = bytes([3, len(name)]) + name
-    sock.sendall(b'\x05\x01\x00' + addr + port.to_bytes(2, 'big') + early)
+    sock.sendall(b'\x05\x01\x00' + endpoint(host, port) + early)
 
 
 def fd_count(proc):
@@ -193,6 +188,164 @@ def check_dns(directory, target, cert, key):
                 dest.sendall(b'expired')
                 assert receive(sock, 7) == b'expired'
             assert log.read_text().splitlines().count('retry.test') == 2
+            check_udp_dns(client)
+            assert log.read_text().splitlines().count('udp.test') == 1
+
+
+def endpoint(host, port):
+    if ':' in host:
+        addr = b'\x04' + socket.inet_pton(socket.AF_INET6, host)
+    elif host == HOST:
+        addr = b'\x01' + socket.inet_aton(host)
+    else:
+        addr = bytes([3, len(host)]) + host.encode('ascii')
+    return addr + port.to_bytes(2, 'big')
+
+
+@contextmanager
+def associate(client, host=HOST):
+    family = socket.AF_INET6 if ':' in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as source, \
+            socket.create_connection((host, client), timeout=4) as control:
+        source.bind((host, 0))
+        source.settimeout(3)
+        control.sendall(b'\x05\x01\x00')
+        assert receive(control, 2) == b'\x05\x00'
+        control.sendall(b'\x05\x03\x00' + endpoint(host, 0))
+        expected = b'\x05\x00\x00' + endpoint(host, 0)
+        reply = receive(control, len(expected))
+        assert reply[:-2] == expected[:-2]
+        relay = (host, int.from_bytes(reply[-2:], 'big'))
+        yield control, source, relay
+
+
+def udp_roundtrip(client, host, family):
+    with socket.socket(family, socket.SOCK_DGRAM) as target, \
+            socket.socket(family, socket.SOCK_DGRAM) as other, \
+            associate(client, host) as (_, source, relay):
+        target.bind((host, 0))
+        target.settimeout(3)
+        address = endpoint(host, target.getsockname()[1])
+        prefix = bytes(3) + address
+        source.sendto(b'\x00\x00\x01' + address + b'fragment', relay)
+        source.sendto(b'\x00\x00\x00\x03\xff', relay)
+        for payload in (b'first', b'', b'\x00\r\n' * 20000):
+            source.sendto(prefix + payload, relay)
+            data, sender = target.recvfrom(65535)
+            assert data == payload
+            if payload == b'first':
+                other.sendto(prefix + b'wrong source', relay)
+                other.sendto(b'unsolicited', sender)
+                assert not select.select([target, source], [], [], .1)[0]
+            target.sendto(data, sender)
+            assert source.recv(65535) == prefix + payload
+        # A second target on the same association must have its own reply header.
+        other.settimeout(3)
+        second = bytes(3) + endpoint(host, other.getsockname()[1])
+        source.sendto(second + b'another', relay)
+        data, sender = other.recvfrom(65535)
+        assert data == b'another'
+        other.sendto(data, sender)
+        assert source.recv(65535) == second + data
+
+
+def udp_wire(server, cert):
+    context = ssl.create_default_context(cafile=cert)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as target, \
+            socket.create_connection((HOST, server), timeout=3) as raw, \
+            context.wrap_socket(raw, server_hostname='localhost') as stream:
+        target.bind((HOST, 0))
+        target.settimeout(3)
+        header = hashlib.sha224(b'loopback').hexdigest().encode() + b'\r\n\x03' + endpoint(HOST, 0) + b'\r\n'
+        address = endpoint(HOST, target.getsockname()[1])
+        first = address + b'\x00\x04\r\nA\r\nB'
+        second = address + b'\x00\x03\r\nxyz'
+        stream.sendall(header + first[:-2])
+        assert not select.select([target], [], [], .1)[0]
+        stream.sendall(first[-2:] + second)
+        for frame in (first, second):
+            data, sender = target.recvfrom(65535)
+            assert data == frame[len(address) + 4:]
+            target.sendto(data, sender)
+            assert receive(stream, len(frame)) == frame
+        stream.sendall(address + b'\x00\x00XX')
+        assert stream.recv(1) == b''
+
+
+def check_udp_client_wire(directory, cert, key):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    header = hashlib.sha224(b'loopback').hexdigest().encode() + b'\r\n\x03' + endpoint(HOST, 0) + b'\r\n'
+    address = endpoint('udp.test', 1234)
+    frame = address + b'\x00\x03\r\nabc'
+
+    def serve(listener):
+        with listener.accept()[0] as raw:
+            raw.settimeout(4)
+            with context.wrap_socket(raw, server_side=True) as stream:
+                assert receive(stream, len(header)) == header
+                for _ in range(2):
+                    assert receive(stream, len(frame)) == frame
+                    stream.sendall(frame)
+                assert stream.recv(1) == b''
+
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind((HOST, 0))
+        listener.listen()
+        listener.settimeout(4)
+        result = pool.submit(serve, listener)
+        with proxy(directory, 'client', dict(cert=cert, sni='localhost'), listener.getsockname()[1]) as (client, _):
+            with associate(client) as (_, source, relay):
+                packet = bytes(3) + address + b'abc'
+                for _ in range(2):
+                    source.sendto(packet, relay)
+                    assert source.recv(65535) == packet
+            result.result(timeout=5)
+
+
+def check_udp(directory, cert, key):
+    check_udp_client_wire(directory, cert, key)
+    with proxy(directory, 'server', dict(cert=cert, key=key)) as (server, sp):
+        udp_wire(server, cert)
+        with proxy(directory, 'client', dict(cert=cert, sni='localhost'), server,
+                   udp_timeout=1) as (client, cp):
+            baseline = [fd_count(p) for p in (sp, cp)]
+            udp_roundtrip(client, HOST, socket.AF_INET)
+            with associate(client) as (control, _, _):
+                start = time.monotonic()
+                assert control.recv(1) == b''
+                assert time.monotonic() - start >= .9
+            for _ in range(100):
+                if all(fd_count(p) <= n for p, n in zip((sp, cp), baseline)):
+                    break
+                time.sleep(.01)
+            else:
+                raise AssertionError('UDP descriptors not released')
+        if socket.has_ipv6:
+            try:
+                with socket.socket(socket.AF_INET6) as probe:
+                    probe.bind(('::1', 0))
+            except OSError:
+                return
+            with proxy(directory, 'client', dict(cert=cert, sni='localhost'), server,
+                       listen='::1') as (client, _):
+                udp_roundtrip(client, '::1', socket.AF_INET6)
+
+
+def check_udp_dns(client):
+    with associate(client) as (_, source, relay), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as target:
+        target.bind((HOST, 0))
+        target.settimeout(4)
+        port = target.getsockname()[1]
+        for host in ('missing.test', 'udp.test', 'udp.test', 'slow.test', HOST):
+            source.sendto(bytes(3) + endpoint(host, port) + host.encode(), relay)
+        for host in ('udp.test', 'udp.test', HOST):
+            data, sender = target.recvfrom(65535)
+            assert data == host.encode()
+            target.sendto(data, sender)
+            assert source.recv(65535) == bytes(3) + endpoint(HOST, port) + data
+        # The timed-out result must not cause a delayed send.
+        assert not select.select([target], [], [], 1.2)[0]
 
 
 def run(directory, target):
@@ -201,6 +354,9 @@ def run(directory, target):
                     '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
                     '-days', '1', '-keyout', key, '-out', cert], check=True,
                    stderr=subprocess.DEVNULL)
+    if '--udp' in sys.argv:
+        check_udp(directory, cert, key)
+        return
     if '--dns' in sys.argv:
         check_dns(directory, target, cert, key)
         return

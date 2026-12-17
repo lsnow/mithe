@@ -22,7 +22,7 @@ int __wrap_getaddrinfo(const char *host, const char *service, const struct addri
     fclose(log);
     if (strcmp(host, "slow.test") == 0) {
         usleep(2000000);
-    } else if (strcmp(host, "retry.test") != 0) {
+    } else if (strcmp(host, "retry.test") != 0 && strcmp(host, "udp.test") != 0) {
         return EAI_NONAME;
     }
     int rc = __real_getaddrinfo("127.0.0.1", service, hints, result);

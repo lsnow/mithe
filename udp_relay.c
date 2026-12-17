@@ -1,349 +1,306 @@
-#include "trojan.h"
-#include <sys/socket.h>
-#include <sys/epoll.h>
-#include <netinet/in.h>
+#include "udp.h"
 #include <arpa/inet.h>
-#include <unistd.h>
-#include <string.h>
 #include <errno.h>
-#include <time.h>
+#include <openssl/err.h>
+#include <stdlib.h>
+#include <sys/epoll.h>
+#include <unistd.h>
 
-static udp_session_t *udp_session_new(void)
+#define UDP_TARGETS 64
+
+/* One TLS connection owns the association and its datagram sockets. All three
+ * descriptors point to the same epoll object and are drained together. */
+struct udp_session {
+    int sockets[2];
+    struct sockaddr_storage client;
+    bool pinned;
+    uint8_t targets[UDP_TARGETS][19];
+    unsigned cursor;
+    uint8_t input[UDP_FRAME_MAX];
+    size_t used;
+    udp_packet_t pending;
+    uint8_t output[UDP_FRAME_MAX];
+    size_t sent;
+    size_t queued;
+};
+
+static socklen_t addr_size(const struct sockaddr_storage *addr)
 {
-    udp_session_t *session = calloc(1, sizeof(udp_session_t));
-    if (session) {
-        session->client_fd = -1;
-        session->remote_fd = -1;
-        session->last_activity = time(NULL);
-    }
-    return session;
+    return addr->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
 }
 
-static void udp_session_free(udp_session_t *session)
+static void set_port(struct sockaddr_storage *addr, uint16_t port)
 {
-    if (!session) return;
-    
-    if (session->client_fd >= 0) {
-        close(session->client_fd);
-    }
-    if (session->remote_fd >= 0) {
-        close(session->remote_fd);
-    }
-    if (session->ssl) {
-        SSL_free(session->ssl);
-    }
-    
-    free(session);
-}
-
-udp_relay_t *udp_relay_init(config_t *config, int epoll_fd, SSL_CTX *ssl_ctx)
-{
-    udp_relay_t *relay = calloc(1, sizeof(udp_relay_t));
-    if (!relay) {
-        return NULL;
-    }
-    
-    relay->config = config;
-    relay->epoll_fd = epoll_fd;
-    relay->ssl_ctx = ssl_ctx;
-    relay->sessions = NULL;
-    relay->session_count = 0;
-    
-    return relay;
-}
-
-void udp_relay_cleanup(udp_relay_t *relay)
-{
-    if (!relay) return;
-    
-    udp_session_t *session = relay->sessions;
-    while (session) {
-        udp_session_t *next = session->next;
-        udp_session_free(session);
-        session = next;
-    }
-    
-    free(relay);
-}
-
-static udp_session_t *find_session_by_client(udp_relay_t *relay, const struct sockaddr *addr, socklen_t addr_len)
-{
-    udp_session_t *session = relay->sessions;
-    while (session) {
-        if (session->client_addr_len == addr_len &&
-            memcmp(&session->client_addr, addr, addr_len) == 0) {
-            return session;
-        }
-        session = session->next;
-    }
-    return NULL;
-}
-
-/* Client mode: Start UDP session tunneled through TCP/TLS */
-int udp_relay_start_session_client(udp_relay_t *relay, const struct sockaddr *client_addr, socklen_t addr_len,
-                                    const char *dest_addr, uint16_t dest_port, connection_t *tcp_conn)
-{
-    /* In client mode, UDP is tunneled through the existing TCP connection */
-    /* The tcp_conn should be in UDP relay state */
-    
-    /* Create UDP socket for local client communication */
-    int udp_fd = socket(client_addr->sa_family, SOCK_DGRAM, 0);
-    if (udp_fd < 0) {
-        LOG_ERROR("Failed to create UDP socket: %s", strerror(errno));
-        return -1;
-    }
-    
-    connection_set_nonblocking(udp_fd);
-    
-    /* Bind to local address */
-    struct sockaddr_storage local_addr;
-    memset(&local_addr, 0, sizeof(local_addr));
-    local_addr.ss_family = client_addr->sa_family;
-    
-    if (bind(udp_fd, (struct sockaddr *)&local_addr, sizeof(local_addr)) < 0) {
-        LOG_ERROR("Failed to bind UDP socket: %s", strerror(errno));
-        close(udp_fd);
-        return -1;
-    }
-    
-    udp_session_t *session = udp_session_new();
-    if (!session) {
-        close(udp_fd);
-        return -1;
-    }
-    
-    session->client_fd = udp_fd;
-    memcpy(&session->client_addr, client_addr, addr_len);
-    session->client_addr_len = addr_len;
-    
-    /* Store destination info */
-    memset(&session->remote_addr, 0, sizeof(session->remote_addr));
-    session->remote_addr.ss_family = AF_INET;  /* Simplified - should resolve dest_addr */
-    struct sockaddr_in *sin = (struct sockaddr_in *)&session->remote_addr;
-    inet_pton(AF_INET, dest_addr, &sin->sin_addr);
-    sin->sin_port = htons(dest_port);
-    session->remote_addr_len = sizeof(struct sockaddr_in);
-    
-    /* Add to linked list */
-    session->next = relay->sessions;
-    if (relay->sessions) {
-        relay->sessions->prev = session;
-    }
-    relay->sessions = session;
-    relay->session_count++;
-    
-    /* Add to epoll */
-    struct epoll_event ev;
-    ev.events = EPOLLIN | EPOLLET;
-    ev.data.ptr = session;
-    epoll_ctl(relay->epoll_fd, EPOLL_CTL_ADD, udp_fd, &ev);
-    
-    LOG_INFO("UDP session started (client mode)");
-    
-    return 0;
-}
-
-/* Server mode: Start UDP session to target */
-int udp_relay_start_session_server(udp_relay_t *relay, const struct sockaddr *client_addr, socklen_t addr_len)
-{
-    /* Check if session already exists */
-    udp_session_t *existing = find_session_by_client(relay, client_addr, addr_len);
-    if (existing) {
-        existing->last_activity = time(NULL);
-        return 0;  /* Session exists, just update activity */
-    }
-    
-    /* Create UDP socket for client communication */
-    int client_fd = socket(client_addr->sa_family, SOCK_DGRAM, 0);
-    if (client_fd < 0) {
-        LOG_ERROR("Failed to create UDP socket: %s", strerror(errno));
-        return -1;
-    }
-    
-    connection_set_nonblocking(client_fd);
-    
-    /* Create UDP socket for remote communication */
-    int remote_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (remote_fd < 0) {
-        LOG_ERROR("Failed to create remote UDP socket: %s", strerror(errno));
-        close(client_fd);
-        return -1;
-    }
-    
-    connection_set_nonblocking(remote_fd);
-    
-    udp_session_t *session = udp_session_new();
-    if (!session) {
-        close(client_fd);
-        close(remote_fd);
-        return -1;
-    }
-    
-    session->client_fd = client_fd;
-    session->remote_fd = remote_fd;
-    memcpy(&session->client_addr, client_addr, addr_len);
-    session->client_addr_len = addr_len;
-    
-    /* Add to linked list */
-    session->next = relay->sessions;
-    if (relay->sessions) {
-        relay->sessions->prev = session;
-    }
-    relay->sessions = session;
-    relay->session_count++;
-    
-    /* Add client fd to epoll */
-    struct epoll_event ev;
-    ev.events = EPOLLIN | EPOLLET;
-    ev.data.ptr = session;
-    epoll_ctl(relay->epoll_fd, EPOLL_CTL_ADD, client_fd, &ev);
-    
-    LOG_INFO("UDP session started (server mode), total sessions: %d", relay->session_count);
-    
-    return 0;
-}
-
-void udp_relay_handle_packet_client(udp_relay_t *relay, udp_session_t *session)
-{
-    uint8_t buf[UDP_BUFFER_SIZE];
-    struct sockaddr_storage src_addr;
-    socklen_t src_len = sizeof(src_addr);
-    
-    ssize_t n = recvfrom(session->client_fd, buf, sizeof(buf), 0,
-                         (struct sockaddr *)&src_addr, &src_len);
-    if (n <= 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            LOG_ERROR("UDP recvfrom error: %s", strerror(errno));
-        }
-        return;
-    }
-    
-    session->last_activity = time(NULL);
-    
-    /* Parse SOCKS5 UDP request */
-    struct sockaddr_storage dest_addr;
-    uint8_t *payload;
-    size_t payload_len;
-    
-    if (udp_packet_parse(buf, n, &dest_addr, &payload, &payload_len) < 0) {
-        LOG_WARN("Failed to parse UDP packet");
-        return;
-    }
-    
-    /* Build Trojan UDP packet: [Address][Payload] */
-    uint8_t trojan_buf[UDP_BUFFER_SIZE];
-    int trojan_len = udp_packet_build(trojan_buf, (struct sockaddr *)&dest_addr, payload, payload_len);
-    if (trojan_len < 0) {
-        LOG_WARN("Failed to build Trojan UDP packet");
-        return;
-    }
-    
-    /* Send through TCP connection (need to find associated TCP conn) */
-    /* This is simplified - in real implementation, need to find the right TCP connection */
-    LOG_INFO("UDP packet from client, dest: %s:%d, size: %zu",
-             inet_ntoa(((struct sockaddr_in *)&dest_addr)->sin_addr),
-             ntohs(((struct sockaddr_in *)&dest_addr)->sin_port),
-             payload_len);
-}
-
-void udp_relay_handle_packet_server(udp_relay_t *relay, udp_session_t *session)
-{
-    uint8_t buf[UDP_BUFFER_SIZE];
-    struct sockaddr_storage src_addr;
-    socklen_t src_len = sizeof(src_addr);
-    
-    /* Receive from client side */
-    ssize_t n = recvfrom(session->client_fd, buf, sizeof(buf), 0,
-                         (struct sockaddr *)&src_addr, &src_len);
-    if (n <= 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            LOG_ERROR("UDP recvfrom error: %s", strerror(errno));
-        }
-        return;
-    }
-    
-    session->last_activity = time(NULL);
-    
-    /* Parse SOCKS5 UDP request */
-    struct sockaddr_storage dest_addr;
-    uint8_t *payload;
-    size_t payload_len;
-    
-    if (udp_packet_parse(buf, n, &dest_addr, &payload, &payload_len) < 0) {
-        LOG_WARN("Failed to parse UDP packet");
-        return;
-    }
-    
-    /* Forward to destination */
-    ssize_t sent = sendto(session->remote_fd, payload, payload_len, 0,
-                          (struct sockaddr *)&dest_addr, 
-                          dest_addr.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
-    if (sent < 0) {
-        LOG_ERROR("UDP sendto error: %s", strerror(errno));
-        return;
-    }
-    
-    LOG_INFO("UDP forwarded to %s:%d, size: %zd",
-              inet_ntoa(((struct sockaddr_in *)&dest_addr)->sin_addr),
-              ntohs(((struct sockaddr_in *)&dest_addr)->sin_port),
-              sent);
-}
-
-void udp_relay_handle_packet(udp_relay_t *relay, int fd, uint32_t events)
-{
-    if (!relay) return;
-    
-    /* Find session by fd */
-    udp_session_t *session = relay->sessions;
-    while (session) {
-        if (session->client_fd == fd || session->remote_fd == fd) {
-            break;
-        }
-        session = session->next;
-    }
-    
-    if (!session) {
-        LOG_WARN("UDP packet for unknown session");
-        return;
-    }
-    
-    if (relay->config->run_type == RUN_CLIENT) {
-        udp_relay_handle_packet_client(relay, session);
+    if (addr->ss_family == AF_INET) {
+        ((struct sockaddr_in *)addr)->sin_port = htons(port);
     } else {
-        udp_relay_handle_packet_server(relay, session);
+        ((struct sockaddr_in6 *)addr)->sin6_port = htons(port);
     }
 }
 
-void udp_relay_cleanup_expired(udp_relay_t *relay)
+static int open_socket(server_context_t *ctx, connection_t *tls, int family)
 {
-    if (!relay) return;
-    
-    time_t now = time(NULL);
-    udp_session_t *session = relay->sessions;
-    
-    while (session) {
-        udp_session_t *next = session->next;
-        
-        if (now - session->last_activity > UDP_TIMEOUT) {
-            LOG_INFO("Cleaning up expired UDP session");
-            
-            /* Remove from epoll */
-            epoll_ctl(relay->epoll_fd, EPOLL_CTL_DEL, session->client_fd, NULL);
-            
-            /* Remove from linked list */
-            if (session->prev) {
-                session->prev->next = session->next;
-            } else {
-                relay->sessions = session->next;
-            }
-            if (session->next) {
-                session->next->prev = session->prev;
-            }
-            
-            udp_session_free(session);
-            relay->session_count--;
+    int *slot = &tls->udp->sockets[family == AF_INET6];
+    if (*slot >= 0) {
+        return *slot;
+    }
+    int fd = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLET, .data.ptr = tls };
+    if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        close(fd);
+        return -1;
+    }
+    *slot = fd;
+    return fd;
+}
+
+void udp_cleanup(connection_t *tls)
+{
+    if (!tls->udp) {
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (tls->udp->sockets[i] >= 0) {
+            close(tls->udp->sockets[i]);
         }
-        
-        session = next;
+    }
+    free(tls->udp);
+    tls->udp = NULL;
+}
+
+int udp_start(server_context_t *ctx, connection_t *tls)
+{
+    struct udp_session *s = tls->udp = calloc(1, sizeof(*s));
+    if (!s) {
+        return -1;
+    }
+    s->sockets[0] = s->sockets[1] = -1;
+    tls->state = CONN_STATE_UDP_TUNNEL;
+    tls->activity_ms = monotonic_ms();
+    if (tls->type == CONN_TYPE_SERVER) {
+        /* The first datagrams may share the record containing the request. */
+        s->used = buffer_avail_read(&tls->rx_buf);
+        memcpy(s->input, buffer_read_ptr(&tls->rx_buf), s->used);
+        buffer_advance_read(&tls->rx_buf, s->used);
+        return 0;
+    }
+
+    connection_t *control = tls->peer;
+    struct sockaddr_storage local;
+    socklen_t len = sizeof(local);
+    if (getsockname(control->fd, (struct sockaddr *)&local, &len) < 0) {
+        return -1;
+    }
+    int fd = open_socket(ctx, tls, local.ss_family);
+    set_port(&local, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&local, len) < 0 ||
+        getsockname(fd, (struct sockaddr *)&local, &len) < 0) {
+        return -1;
+    }
+    len = sizeof(s->client);
+    if (getpeername(control->fd, (struct sockaddr *)&s->client, &len) < 0) {
+        return -1;
+    }
+    set_port(&s->client, control->dest_port);
+    s->pinned = control->dest_port != 0;
+    uint8_t *reply = buffer_write_ptr(&control->tx_buf);
+    reply[0] = 5;
+    reply[1] = reply[2] = 0;
+    buffer_advance_write(&control->tx_buf, 3 + udp_address(reply + 3, &local));
+    return buffer_write_to_socket(&control->tx_buf, control->fd) < 0 ? -1 : 0;
+}
+
+/* Accept replies only from endpoints used by this association. */
+static bool known_target(struct udp_session *s, const uint8_t *address, size_t len)
+{
+    for (unsigned i = 0; i < UDP_TARGETS; i++) {
+        if (!memcmp(s->targets[i], address, len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void forward_datagram(server_context_t *ctx, connection_t *tls, const udp_packet_t *p)
+{
+    struct udp_session *s = tls->udp;
+    if (tls->type == CONN_TYPE_CLIENT) {
+        if (s->pinned) {
+            uint8_t data[UDP_FRAME_MAX];
+            size_t n = udp_encode(data, true, p);
+            int fd = s->sockets[s->client.ss_family == AF_INET6];
+            sendto(fd, data, n, MSG_NOSIGNAL, (struct sockaddr *)&s->client, addr_size(&s->client));
+        }
+        return;
+    }
+    struct sockaddr_storage dest = p->endpoint;
+    set_port(&dest, p->port);
+    int fd = open_socket(ctx, tls, dest.ss_family);
+    if (fd < 0 || sendto(fd, p->payload, p->length, MSG_NOSIGNAL,
+                         (struct sockaddr *)&dest, addr_size(&dest)) < 0) {
+        return; /* A single failed UDP send does not end the association. */
+    }
+    uint8_t wire[19];
+    size_t len = udp_address(wire, &dest);
+    if (!known_target(s, wire, len)) {
+        memcpy(s->targets[s->cursor++ % UDP_TARGETS], wire, len);
+    }
+}
+
+/* A pending DNS lookup pins the first complete frame in input. Only this
+ * association pauses its TLS reads; return traffic continues independently. */
+void udp_lookup_done(server_context_t *ctx, connection_t *tls, const struct sockaddr_storage *addr)
+{
+    struct udp_session *s = tls->udp;
+    if (addr) {
+        s->pending.endpoint = *addr;
+        forward_datagram(ctx, tls, &s->pending);
+    }
+    size_t consumed = s->pending.address_len + 4 + s->pending.length;
+    s->used -= consumed;
+    memmove(s->input, s->input + consumed, s->used);
+    udp_process(ctx, tls);
+}
+
+static int read_tunnel(server_context_t *ctx, connection_t *tls)
+{
+    struct udp_session *s = tls->udp;
+    while (!tls->dial) {
+        size_t offset = 0;
+        while (offset < s->used) {
+            udp_packet_t p;
+            int rc = udp_decode(s->input + offset, s->used - offset, false, &p);
+            if (rc < 0) {
+                return -1;
+            }
+            if (rc > 0) {
+                break;
+            }
+            tls->activity_ms = monotonic_ms();
+            if (tls->type == CONN_TYPE_SERVER && p.domain[0]) {
+                rc = udp_lookup(ctx, tls, p.domain, &p.endpoint);
+                if (rc == 0) {
+                    s->pending = p;
+                    break;
+                }
+            }
+            if (rc >= 0) {
+                forward_datagram(ctx, tls, &p);
+            }
+            offset += p.address_len + 4 + p.length;
+        }
+        if (offset) {
+            s->used -= offset;
+            memmove(s->input, s->input + offset, s->used);
+            if (tls->dial) {
+                s->pending.address = s->input;
+                s->pending.payload = s->input + s->pending.address_len + 4;
+            }
+        }
+        if (tls->dial) {
+            return 0;
+        }
+        ERR_clear_error();
+        int n = SSL_read(tls->ssl, s->input + s->used, (int)(sizeof(s->input) - s->used));
+        if (n <= 0) {
+            int err = SSL_get_error(tls->ssl, n);
+            return err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ? 0 : -1;
+        }
+        s->used += n;
+    }
+    return 0;
+}
+
+static bool accept_client(struct udp_session *s, const struct sockaddr_storage *from)
+{
+    uint8_t expected[19], actual[19];
+    size_t len = udp_address(expected, &s->client);
+    if (udp_address(actual, from) != len || memcmp(expected, actual, s->pinned ? len : len - 2)) {
+        return false;
+    }
+    s->client = *from;
+    s->pinned = true;
+    return true;
+}
+
+/* Keep exactly one encoded frame stable while OpenSSL needs a write retry. */
+static int flush_frame(connection_t *tls)
+{
+    struct udp_session *s = tls->udp;
+    while (s->sent < s->queued) {
+        ERR_clear_error();
+        int n = SSL_write(tls->ssl, s->output + s->sent, (int)(s->queued - s->sent));
+        if (n <= 0) {
+            int err = SSL_get_error(tls->ssl, n);
+            return err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ? 1 : -1;
+        }
+        s->sent += n;
+    }
+    s->sent = s->queued = 0;
+    return 0;
+}
+
+static int drain_datagrams(connection_t *tls)
+{
+    struct udp_session *s = tls->udp;
+    int rc = flush_frame(tls);
+    if (rc) {
+        return rc;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fd = s->sockets[i];
+        while (fd >= 0) {
+            uint8_t data[UDP_BUFFER_SIZE], wire[19];
+            struct sockaddr_storage from;
+            socklen_t len = sizeof(from);
+            ssize_t n = recvfrom(fd, data, sizeof(data), 0, (struct sockaddr *)&from, &len);
+            if (n < 0) {
+                if (errno == EINTR || errno == ECONNREFUSED) {
+                    continue;
+                }
+                break;
+            }
+            udp_packet_t p;
+            if (tls->type == CONN_TYPE_CLIENT) {
+                if (udp_decode(data, n, true, &p) || !accept_client(s, &from)) {
+                    continue;
+                }
+            } else {
+                p.address_len = udp_address(wire, &from);
+                if (!known_target(s, wire, p.address_len)) {
+                    continue;
+                }
+                p.address = wire;
+                p.payload = data;
+                p.length = n;
+            }
+            tls->activity_ms = monotonic_ms();
+            s->queued = udp_encode(s->output, false, &p);
+            rc = flush_frame(tls);
+            if (rc) {
+                return rc;
+            }
+        }
+    }
+    return 0;
+}
+
+void udp_process(server_context_t *ctx, connection_t *tls)
+{
+    /* The authenticated request precedes all datagrams, exactly once. */
+    if (buffer_avail_read(&tls->tx_buf)) {
+        if (buffer_write_to_ssl(&tls->tx_buf, tls->ssl) < 0) {
+            connection_close(tls, ctx);
+            return;
+        }
+        if (buffer_avail_read(&tls->tx_buf)) {
+            return;
+        }
+    }
+    if (read_tunnel(ctx, tls) < 0 || drain_datagrams(tls) < 0) {
+        connection_close(tls, ctx);
     }
 }

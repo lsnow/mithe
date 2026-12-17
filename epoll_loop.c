@@ -4,6 +4,7 @@
 #include <netinet/tcp.h>
 #include <errno.h>
 #include "trojan.h"
+#include "udp.h"
 
 #define SWEEP_MS 250
 
@@ -95,10 +96,10 @@ static void expire_connections(server_context_t *ctx, int64_t now)
             case CONN_STATE_TROJAN_HEADER:
                 seconds = ctx->config->handshake_timeout;
                 break;
+            case CONN_STATE_UDP_TUNNEL:
+                seconds = ctx->config->udp_timeout;
+                break;
             case CONN_STATE_PROXYING:
-                if (conn->peer && conn->peer->state == CONN_STATE_SOCKS5_UDP) {
-                    continue;
-                }
                 seconds = ctx->config->idle_timeout;
                 break;
             default:
@@ -114,6 +115,8 @@ static void expire_connections(server_context_t *ctx, int64_t now)
             } else {
                 connection_close(conn, ctx);
             }
+        } else if (conn->state == CONN_STATE_UDP_TUNNEL && conn->dial) {
+            udp_check_dns(ctx, conn, now);
         }
     }
 }
@@ -136,6 +139,10 @@ void epoll_loop_run(server_context_t *ctx)
                 continue;
             }
             if (conn->state == CONN_STATE_CLOSING) {
+                continue;
+            }
+            if (conn->state == CONN_STATE_UDP_TUNNEL) {
+                udp_process(ctx, conn);
                 continue;
             }
             if (conn->state == CONN_STATE_CONNECTING) {

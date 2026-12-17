@@ -10,3 +10,4 @@ server.c
 socks5.c
 trojan_proto.c
 udp_packet.c
+udp_relay.c

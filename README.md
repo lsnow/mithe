@@ -42,13 +42,13 @@ sudo make install
 
 ### Build checks and loopback tests
 
-Both builds read `sources.txt`. The default executable uses the standard TCP path;
-`client_pool.c`, `server_session.c` and `udp_relay.c` are experimental and are not
-linked. `pool_size` does not activate the pool in this build. UDP forwarding is
-not covered by the TCP milestone.
+Both builds read `sources.txt` and include TCP and UDP forwarding.
+`client_pool.c` and `server_session.c` are experimental and are not linked.
+`pool_size` does not activate the pool in this build.
 
 ```bash
 make test
+python3 tests/loopback.py ./trojan --udp  # UDP only, after building
 make MODE=debug SANITIZE=address,undefined test
 
 meson setup build-debug --buildtype=debug -Db_sanitize=address,undefined
@@ -126,7 +126,7 @@ substitution is never linked into the installed binary.
 }
 ```
 
-### TCP addressing and timeouts
+### Addressing and timeouts
 
 Use a numeric IPv4 or IPv6 address for `local_addr` (for example `127.0.0.1`
 or `::1`, without brackets). Outbound TCP supports either family and hostnames.
@@ -144,6 +144,7 @@ Both modes accept the following top-level options (defaults in seconds):
 | `connect_timeout` | 10 | Per-address outbound TCP connect, excluding DNS resolution |
 | `handshake_timeout` | 10 | SOCKS5 negotiation, outgoing TLS handshake, or incoming TLS handshake plus Trojan header |
 | `idle_timeout` | 300 | TCP relay with no data read or written in either direction |
+| `udp_timeout` | 60 | UDP association with no datagrams in either direction |
 
 Set an individual timeout or cache TTL to `0` to disable it. Negative values
 are rejected. Each process caches up to 64 names and allows at most 128 pending
@@ -154,6 +155,20 @@ The event loop checks deadlines every 250 ms using a monotonic clock. A TCP
 half-close drains pending bytes and ends only that direction; the reverse path
 remains available until its own EOF, a transport error, or idle expiry. UDP
 sessions are not subject to the TCP idle timeout.
+
+### UDP ASSOCIATE
+
+The client binds a UDP port on the local address of the SOCKS5 control socket.
+Keep that TCP connection open for the entire association. Only the TCP peer's
+IP and requested UDP port are accepted. If the requested port is zero, the
+first valid packet selects it. SOCKS5 fragmentation (`FRAG != 0`) is unsupported.
+
+The server supports IPv4, IPv6 and domain destinations. A domain uses the first
+system resolver result, with the same cache and query timeout as TCP. A lookup
+pauses subsequent outbound frames on that association only. A failed lookup
+or datagram send drops that packet, not the entire session. Each association
+tracks up to 64 remote endpoints for filtering replies. UDP on the client and
+target sides is best effort; the tunnel itself uses TLS over TCP.
 
 ### SSL Optimization Options
 
@@ -208,13 +223,15 @@ This implementation follows the [Trojan Protocol](https://trojan-gfw.github.io/t
 1. **TLS Handshake**: All connections start with a real TLS handshake
 2. **Authentication**: SHA224(password) + CRLF sent as the first 58 bytes
 3. **Socks5-like Request**: CMD + ATYP + DST.ADDR + DST.PORT + CRLF
-4. **Data Transfer**: After authentication, raw TCP data is tunneled through TLS
+4. **Data Transfer**: CONNECT (`0x01`) carries a raw byte stream. UDP ASSOCIATE
+   (`0x03`) carries repeated `ATYP | ADDR | PORT | LENGTH | CRLF | PAYLOAD`
+   frames with a two-byte big-endian payload length. Authentication is sent once.
 
 ## Architecture
 
 - **epoll Loop**: One event loop owns connections; DNS workers exchange messages over a Unix socket pair.
 - **Connection Management**: Linked list of connection structures
-- **SSL Handling**: Non-blocking SSL I/O using OpenSSL's memory BIO
+- **SSL Handling**: Non-blocking OpenSSL I/O using socket BIOs
 - **SOCKS5**: Built-in SOCKS5 proxy support on client side
 
 ## Security Notes

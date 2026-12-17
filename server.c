@@ -1,4 +1,5 @@
 #include "trojan.h"
+#include "udp.h"
 #include <sys/epoll.h>
 #include <unistd.h>
 #include <errno.h>
@@ -66,10 +67,20 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
         return;
     }
     size_t consumed = 0;
+    uint8_t command;
     int ret = trojan_parse_header(buffer_read_ptr(in), avail, ctx->config->password,
-                                  conn->dest_addr, &conn->dest_port, &consumed);
+                                  conn->dest_addr, &conn->dest_port, &consumed, &command);
     if (ret > 0) {
         return; /* Incomplete header, wait for another TLS record. */
+    }
+    if (ret == 0 && command == 0x03) {
+        buffer_advance_read(in, consumed);
+        if (udp_start(ctx, conn) < 0) {
+            connection_close(conn, ctx);
+        } else {
+            udp_process(ctx, conn);
+        }
+        return;
     }
     const char *addr = ret < 0 ? ctx->config->target_addr : conn->dest_addr;
     uint16_t port = ret < 0 ? ctx->config->target_port : conn->dest_port;

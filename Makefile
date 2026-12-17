@@ -40,6 +40,7 @@ test: $(TARGET) $(OBJDIR)/test-dns
 	./$(TARGET) -t -c client.json.example
 	./$(TARGET) -t -c server.json.example
 	python3 tests/loopback.py ./$(TARGET)
+	python3 tests/loopback.py ./$(TARGET) --udp
 	python3 tests/loopback.py $(OBJDIR)/test-dns --dns
 
 clean:

@@ -7,6 +7,7 @@
     "password": [
         "your-password"
     ],
+    "udp_timeout": 60,
     "dns_timeout": 5,
     "dns_cache_ttl": 60,
     "log_level": 1,

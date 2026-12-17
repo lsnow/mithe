@@ -1,4 +1,5 @@
 #include "trojan.h"
+#include "udp.h"
 #include <stdlib.h>
 #include <fcntl.h>
 #include <openssl/err.h>
@@ -21,7 +22,6 @@ connection_t *connection_new(int fd, conn_type_t type)
     conn->fd = fd;
     conn->type = type;
     conn->state = CONN_STATE_INIT;
-    conn->peer_fd = -1;
     conn->peer = NULL;
 
     return conn;
@@ -80,12 +80,7 @@ void connection_close(connection_t *conn, server_context_t *ctx)
     conn->next = ctx->retired;
     ctx->retired = conn;
 
-    /* Close UDP socket if present (for SOCKS5 UDP ASSOCIATE) */
-    if (conn->peer_fd >= 0) {
-        epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->peer_fd, NULL);
-        close(conn->peer_fd);
-        conn->peer_fd = -1;
-    }
+    udp_cleanup(conn);
 
     connection_t *peer = conn->peer;
     conn->peer = NULL;

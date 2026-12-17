@@ -8,7 +8,7 @@ int trojan_parse_header(const uint8_t *data,
                         size_t len,
                         const char *password,
                         char *addr, uint16_t *port,
-                        size_t *consumed)
+                        size_t *consumed, uint8_t *command)
 {
     char expected_hash[57];
     sha224_hash((const uint8_t *)password, strlen(password), expected_hash);
@@ -88,11 +88,12 @@ int trojan_parse_header(const uint8_t *data,
 
     pos += 2;
 
+    *command = cmd;
     *consumed = pos;
     return 0;
 }
 
-int trojan_build_header(uint8_t *buf, const char *password, const char *addr, uint16_t port)
+int trojan_build_header(uint8_t *buf, const char *password, const char *addr, uint16_t port, uint8_t cmd)
 {
     char hash[57];
     sha224_hash((const uint8_t *)password, strlen(password), hash);
@@ -103,7 +104,7 @@ int trojan_build_header(uint8_t *buf, const char *password, const char *addr, ui
     buf[pos++] = '\r';
     buf[pos++] = '\n';
 
-    buf[pos++] = 0x01; // CONNECT
+    buf[pos++] = cmd;
 
     struct in_addr in;
     struct in6_addr in6;

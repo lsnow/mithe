@@ -109,8 +109,9 @@ int config_load(const char *filename, config_t *config)
     config->connect_timeout = sjson_get_int(root, "connect_timeout", 10);
     config->handshake_timeout = sjson_get_int(root, "handshake_timeout", 10);
     config->idle_timeout = sjson_get_int(root, "idle_timeout", 300);
+    config->udp_timeout = sjson_get_int(root, "udp_timeout", UDP_TIMEOUT);
     if (config->dns_timeout < 0 || config->dns_cache_ttl < 0 || config->connect_timeout < 0 ||
-        config->handshake_timeout < 0 || config->idle_timeout < 0) {
+        config->handshake_timeout < 0 || config->idle_timeout < 0 || config->udp_timeout < 0) {
         fprintf(stderr, "Timeouts must be non-negative seconds\n");
         sjson_destroy_context(ctx);
         return -1;

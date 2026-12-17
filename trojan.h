@@ -50,6 +50,7 @@ typedef struct {
     int connect_timeout;
     int handshake_timeout;
     int idle_timeout;
+    int udp_timeout;
 
     /* Connection pool config: enabled when pool_size > 1 */
     int pool_size;  /* Default: 3, set to 1 to disable pool */
@@ -89,6 +90,7 @@ typedef enum {
     CONN_STATE_SOCKS5_AUTH,
     CONN_STATE_SOCKS5_REQ,
     CONN_STATE_SOCKS5_UDP,
+    CONN_STATE_UDP_TUNNEL,
     CONN_STATE_TROJAN_HEADER,
     CONN_STATE_RESOLVING,
     CONN_STATE_CONNECTING,
@@ -162,7 +164,7 @@ typedef struct connection {
     BIO *rbio;
     BIO *wbio;
     
-    int peer_fd;
+    struct udp_session *udp;
     struct connection *peer;
     
     buffer_t rx_buf;
@@ -213,28 +215,6 @@ typedef struct simple_session {
     struct simple_session *next;
 } simple_session_t;
 
-/* UDP types (kept for compatibility) */
-typedef struct udp_session {
-    int client_fd;
-    int remote_fd;
-    struct sockaddr_storage client_addr;
-    socklen_t client_addr_len;
-    struct sockaddr_storage remote_addr;
-    socklen_t remote_addr_len;
-    SSL *ssl;
-    time_t last_activity;
-    struct udp_session *next;
-    struct udp_session *prev;
-} udp_session_t;
-
-typedef struct {
-    udp_session_t *sessions;
-    int session_count;
-    int epoll_fd;
-    config_t *config;
-    SSL_CTX *ssl_ctx;
-} udp_relay_t;
-
 /* Config functions */
 int config_load(const char *filename, config_t *config);
 
@@ -253,14 +233,11 @@ int sha224_hash(const uint8_t *input, size_t len, char *output);
 /* Both header parsers return 0 on success, 1 for incomplete input, -1 on error. */
 int socks5_parse_request(const uint8_t *data, size_t len, char *addr, uint16_t *port, size_t *consumed, uint8_t *cmd);
 int socks5_build_response(uint8_t *buf, uint8_t rep, const char *addr, uint16_t port);
-int socks5_build_udp_response(uint8_t *buf, const struct sockaddr *addr);
-int udp_packet_parse(const uint8_t *data, size_t len, struct sockaddr_storage *addr,
-                     uint8_t **payload, size_t *payload_len);
-int udp_packet_build(uint8_t *buf, const struct sockaddr *addr, const uint8_t *payload, size_t payload_len);
 
 /* Trojan protocol functions */
-int trojan_parse_header(const uint8_t *data, size_t len, const char *password, char *addr, uint16_t *port, size_t *consumed);
-int trojan_build_header(uint8_t *buf, const char *password, const char *addr, uint16_t port);
+int trojan_parse_header(const uint8_t *data, size_t len, const char *password, char *addr,
+                        uint16_t *port, size_t *consumed, uint8_t *cmd);
+int trojan_build_header(uint8_t *buf, const char *password, const char *addr, uint16_t port, uint8_t cmd);
 
 /* Epoll loop functions */
 int epoll_loop_init(server_context_t *ctx);
