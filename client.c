@@ -143,7 +143,13 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
     if (ret <= 0) {
         int err = SSL_get_error(conn->ssl, ret);
         if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
-            LOG_ERROR("SSL handshake failed: %s", ERR_error_string(ERR_get_error(), NULL));
+            long verify = SSL_get_verify_result(conn->ssl);
+            if (verify != X509_V_OK) {
+                LOG_ERROR("TLS certificate verification failed: %s", X509_verify_cert_error_string(verify));
+            } else {
+                LOG_ERROR("TLS handshake failed (SSL error %d): %s", err,
+                          ERR_error_string(ERR_get_error(), NULL));
+            }
             connection_close(conn, ctx);
         }
         return;

@@ -1,0 +1,64 @@
+"""Exercise real Make and Meson installs under isolated staging directories."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*command, cwd=ROOT, **environment):
+    subprocess.run(command, cwd=cwd, env={**os.environ, **environment}, check=True)
+
+
+def check(root, prefix, systemd):
+    base = root / prefix.lstrip('/')
+    binary = base / 'bin/trojan'
+    examples = base / 'share/trojan/examples'
+    unit = base / 'lib/systemd/system/trojan-c@.service'
+    users = base / 'lib/sysusers.d/trojan-c.conf'
+    assert binary.is_file() and os.access(binary, os.X_OK)
+    run(binary, '-v')
+    run(binary, '-t', '-c', examples / 'client.json.example')
+    for mode in ['client', 'server']:
+        path = f'{mode}.json.example'
+        assert (examples / path).read_bytes() == (ROOT / path).read_bytes()
+    assert unit.exists() == users.exists() == systemd
+    if systemd:
+        assert f'ExecStart="{prefix}/bin/trojan"' in unit.read_text()
+        assert str(root) not in unit.read_text()
+        if shutil.which('systemd-analyze'):
+            run('systemd-analyze', f'--root={root}', '--man=no', '--generators=no',
+                '--recursive-errors=no', 'verify', 'trojan-c@client.service', 'trojan-c@server.service')
+        if shutil.which('systemd-sysusers'):
+            run('systemd-sysusers', f'--root={root}', '--dry-run')
+    return {binary, examples / 'client.json.example', examples / 'server.json.example', unit, users}
+
+
+def exercise(tmp, builder, systemd):
+    prefix = '/usr' if systemd else '/opt/myth'
+    root = tmp / f'{builder}-{systemd}'
+    config = root / 'etc/trojan-c/server.json'
+    config.parent.mkdir(parents=True)
+    config.write_text('preserve me')
+    if builder == 'make':
+        args = ['make', '-s', '-j2', f'PREFIX={prefix}', f'DESTDIR={root}', f'WITH_SYSTEMD={int(systemd)}']
+        run(*args, 'install')
+        paths = check(root, prefix, systemd)
+        run(*args, 'uninstall')
+    else:
+        build = tmp / f'build-{systemd}'
+        run('meson', 'setup', build, ROOT, f'--prefix={prefix}', f'-Dsystemd={str(systemd).lower()}')
+        run('meson', 'install', '-C', build, '--destdir', root)
+        paths = check(root, prefix, systemd)
+        run('ninja', '-C', build, 'uninstall', DESTDIR=str(root))
+    assert not any(p.exists() for p in paths), f'{builder} left installed files'
+    assert config.read_text() == 'preserve me'
+    print(f'{builder}: install/uninstall OK ({prefix}, systemd={systemd})', flush=True)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    for tool in ['make', 'meson']:
+        for enabled in [False, True]:
+            exercise(Path(tmp), tool, enabled)

@@ -82,7 +82,7 @@ static void watch_listener(server_context_t *ctx, bool enabled)
     struct epoll_event ev = { .events = enabled ? EPOLLIN : 0, .data.ptr = ctx->listener };
     if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, ctx->listen_fd, &ev) < 0) {
         LOG_ERROR("Cannot update listener: %s", strerror(errno));
-        ctx->running = -1;
+        ctx->listener_failed = true;
     }
 }
 
@@ -188,12 +188,12 @@ static void expire_connections(server_context_t *ctx, int64_t now)
     }
 }
 
-void epoll_loop_run(server_context_t *ctx)
+int epoll_loop_run(server_context_t *ctx)
 {
     struct epoll_event events[MAX_EVENTS];
     int64_t sweep = monotonic_ms() + SWEEP_MS;
     int64_t deadline = 0;
-    while (ctx->running >= 0) {
+    while (ctx->running >= 0 && !ctx->listener_failed) {
         if (ctx->stats_requested) {
             ctx->stats_requested = 0;
             print_stats(ctx);
@@ -218,7 +218,7 @@ void epoll_loop_run(server_context_t *ctx)
         int nfds = epoll_wait(ctx->epoll_fd, events, MAX_EVENTS, wait > 0 ? (int)wait : 0);
         if (nfds < 0 && errno != EINTR) {
             LOG_ERROR("epoll_wait: %s", strerror(errno));
-            break;
+            return -1;
         }
         for (int i = 0; i < nfds; i++) {
             connection_t *conn = events[i].data.ptr;
@@ -270,6 +270,7 @@ void epoll_loop_run(server_context_t *ctx)
         }
         release_retired(ctx);
     }
+    return ctx->listener_failed ? -1 : 0;
 }
 
 void epoll_loop_cleanup(server_context_t *ctx)

@@ -62,10 +62,19 @@ install_data('server.json.example',
     install_tag : 'doc'
 )
 
+if get_option('systemd')
+    unit = configuration_data()
+    unit.set('BINDIR', get_option('prefix') / get_option('bindir'))
+    configure_file(input : 'packaging/trojan-c@.service.in', output : 'trojan-c@.service',
+        configuration : unit, install_dir : 'lib/systemd/system')
+    install_data('packaging/trojan-c.conf', install_dir : 'lib/sysusers.d')
+endif
+
 # Summary
 summary({
     'Version': meson.project_version(),
     'Install prefix': get_option('prefix'),
     'Build type': get_option('buildtype'),
     'OpenSSL': openssl_dep.found(),
+    'Systemd units': get_option('systemd'),
 }, section: 'Configuration')

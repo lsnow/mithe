@@ -48,10 +48,28 @@ clean:
 	rm -f $(TARGET) $(SRCS:.c=.o)
 
 PREFIX ?= /usr/local
-BINDIR = $(PREFIX)/bin
+BINDIR ?= $(PREFIX)/bin
+EXAMPLESDIR = $(PREFIX)/share/trojan/examples
+UNITDIR = $(PREFIX)/lib/systemd/system
+SYSUSERSDIR = $(PREFIX)/lib/sysusers.d
+WITH_SYSTEMD ?= 0
+
 install: $(TARGET)
-	install -d $(DESTDIR)$(BINDIR)
-	install -m 755 $(TARGET) $(DESTDIR)$(BINDIR)
+	install -Dm755 $(TARGET) "$(DESTDIR)$(BINDIR)/$(TARGET)"
+	install -Dm644 client.json.example server.json.example -t "$(DESTDIR)$(EXAMPLESDIR)"
+ifeq ($(WITH_SYSTEMD),1)
+	awk -v bindir='$(BINDIR)' '{gsub(/@BINDIR@/, bindir); print}' packaging/trojan-c@.service.in > $(OBJDIR)/trojan-c@.service
+	install -Dm644 $(OBJDIR)/trojan-c@.service "$(DESTDIR)$(UNITDIR)/trojan-c@.service"
+	install -Dm644 packaging/trojan-c.conf "$(DESTDIR)$(SYSUSERSDIR)/trojan-c.conf"
+endif
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/$(TARGET)
+	rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)"
+	rm -f "$(DESTDIR)$(EXAMPLESDIR)/client.json.example" "$(DESTDIR)$(EXAMPLESDIR)/server.json.example"
+ifeq ($(WITH_SYSTEMD),1)
+	rm -f "$(DESTDIR)$(UNITDIR)/trojan-c@.service" "$(DESTDIR)$(SYSUSERSDIR)/trojan-c.conf"
+endif
+
+.PHONY: test-install
+test-install:
+	python3 tests/install.py

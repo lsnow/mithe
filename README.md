@@ -4,7 +4,7 @@ A high-performance Trojan proxy implementation in C using epoll for event-driven
 
 ## Features
 
-- **Trojan Protocol Support**: Full implementation of the Trojan proxy protocol
+- **Trojan Protocol Support**: CONNECT and UDP ASSOCIATE over TLS
 - **TCP and UDP Support**: Both TCP proxy and UDP relay (SOCKS5 UDP ASSOCIATE)
 - **Epoll-based**: High-performance event-driven architecture using Linux epoll
 - **Async I/O**: Non-blocking connect and batch I/O processing for high performance
@@ -40,6 +40,50 @@ make
 sudo make install
 ```
 
+### Packaging and systemd (optional)
+
+Both build systems install `bin/trojan` and `share/trojan/examples/` under the
+selected prefix. They never install live passwords, keys or `/etc` configuration.
+Check for an existing `trojan` binary before installing to a distribution prefix.
+The systemd template and sysusers definition are opt-in:
+
+```bash
+# Choose one build system. Stage into an empty directory for inspection.
+make install WITH_SYSTEMD=1 PREFIX=/usr DESTDIR="$PWD/stage"
+# Or:
+meson setup build-release --prefix=/usr -Dsystemd=true
+meson install -C build-release --destdir "$PWD/stage"
+
+# Verify installation and removal under temporary roots, without root access.
+make test-install
+```
+
+`make test-install` requires both build systems. When available, it also runs
+`systemd-analyze verify` and `systemd-sysusers --dry-run` against the staged
+root. To uninstall, use `make uninstall` with the same prefix, `DESTDIR` and
+`WITH_SYSTEMD` values, or `ninja -C build-release uninstall` for Meson (uses
+its latest install log). Stop running instances first. The service account and
+administrator-managed configuration are not removed by the build system.
+
+After a real system install with systemd enabled, create the `trojan-c` account
+using `systemd-sysusers`, create `/etc/trojan-c` with owner `root:trojan-c`
+and mode `0750`, then place the edited `client.json` or `server.json` there.
+Use `root:trojan-c` and `0640` for configuration and private keys. The service
+cannot read home directories. Prefer absolute certificate paths. Validate before
+starting; `client` and `server` below are instance names, not command options.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl start trojan-c@client.service
+sudo journalctl -u trojan-c@client.service
+sudo systemctl stop trojan-c@client.service
+```
+
+The service validates the chosen JSON file before starting and runs without
+root. `TimeoutStopSec` defaults to 30 seconds; increase it via a systemd drop-in
+if your drain interval or system resolver can take longer. Redirected stderr
+and journal logs are uncolored. Set `NO_COLOR=1` to disable terminal colors.
+
 ### Build checks and loopback tests
 
 Both builds read `sources.txt` and include TCP and UDP forwarding.
@@ -48,6 +92,8 @@ Both builds read `sources.txt` and include TCP and UDP forwarding.
 
 ```bash
 make test
+# Optional: supply your own separately installed original trojan-gfw binary
+python3 -B tests/interop.py ./trojan /path/to/reference/trojan
 python3 tests/loopback.py ./trojan --udp  # UDP only, after building
 make MODE=debug SANITIZE=address,undefined test
 
@@ -152,6 +198,19 @@ not confirmed delivery. Counters accumulate per process until restart.
     }
 }
 ```
+
+### Compatibility with upstream configuration
+
+In server mode, `remote_addr` and `remote_port` select the fallback endpoint
+(default `127.0.0.1:80`). Explicit `target_addr` and `target_port` override
+the corresponding values independently. `ssl.alpn` is an ordered array of
+protocols; when both peers offer a match, server order wins. Server-side
+`ssl.alpn_port_override` maps up to 16 negotiated protocol names to fallback
+ports. `tcp.prefer_ipv4` prioritizes IPv4 results without dropping IPv6 retries.
+The upstream disabled `mysql` section is accepted; `enabled: true` is rejected.
+This is not full upstream feature parity: NAT/forward modes and MySQL are not
+implemented. `fast_open`, `fast_open_qlen`, `plain_http_response` and `dhparam`
+are parsed for compatibility but not applied.
 
 ### Authentication, TLS and limits
 

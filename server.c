@@ -43,6 +43,20 @@ void server_handle_accept(server_context_t *ctx)
     connection_register(ctx, conn, EPOLLIN | EPOLLOUT | EPOLLET);
 }
 
+static uint16_t fallback_port(const config_t *cfg, SSL *ssl)
+{
+    const unsigned char *selected;
+    unsigned int len;
+    SSL_get0_alpn_selected(ssl, &selected, &len);
+    for (size_t i = 0; len && i < cfg->ssl.override_count; i++) {
+        const char *name = cfg->ssl.overrides[i].protocol;
+        if (strlen(name) == len && !memcmp(selected, name, len)) {
+            return cfg->ssl.overrides[i].port;
+        }
+    }
+    return cfg->target_port;
+}
+
 static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
 {
     buffer_t *in = &conn->tx_buf;
@@ -71,7 +85,7 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
         return;
     }
     const char *addr = ret < 0 ? ctx->config->target_addr : conn->dest_addr;
-    uint16_t port = ret < 0 ? ctx->config->target_port : conn->dest_port;
+    uint16_t port = ret < 0 ? fallback_port(ctx->config, conn->ssl) : conn->dest_port;
     connection_t *dest = connection_new(-1, CONN_TYPE_SERVER);
     if (!dest) {
         connection_close(conn, ctx);

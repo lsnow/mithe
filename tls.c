@@ -26,17 +26,35 @@ static int server_credentials(SSL_CTX *ctx, const config_t *cfg)
     return ok;
 }
 
+static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *out_len,
+                       const unsigned char *in, unsigned int in_len, void *arg)
+{
+    (void)ssl;
+    const config_t *cfg = arg;
+    unsigned char *selected;
+    if (SSL_select_next_proto(&selected, out_len, cfg->ssl.alpn, cfg->ssl.alpn_len,
+                              in, in_len) != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
+}
+
 SSL_CTX *tls_context_new(const config_t *cfg)
 {
     bool server = cfg->run_type == RUN_SERVER;
+    unsigned long error;
+    const char *field = "ssl.min_version";
     ERR_clear_error();
     SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
     if (!ctx || !SSL_CTX_set_min_proto_version(ctx, cfg->ssl.min_version)) {
         goto fail;
     }
+    field = "ssl.cipher";
     if (cfg->ssl.cipher[0] && !SSL_CTX_set_cipher_list(ctx, cfg->ssl.cipher)) {
         goto fail;
     }
+    field = "ssl.cipher_tls13";
 #ifdef TLS1_3_VERSION
     if (cfg->ssl.cipher_tls13[0] && !SSL_CTX_set_ciphersuites(ctx, cfg->ssl.cipher_tls13)) {
         goto fail;
@@ -47,17 +65,38 @@ SSL_CTX *tls_context_new(const config_t *cfg)
         goto fail;
     }
 #endif
+    field = "ssl.curves";
     if (cfg->ssl.curves[0] && !SSL_CTX_set1_curves_list(ctx, cfg->ssl.curves)) {
         goto fail;
     }
+    if (cfg->ssl.alpn_len) {
+        field = "ssl.alpn";
+        if (server) {
+            SSL_CTX_set_alpn_select_cb(ctx, select_alpn, (void *)cfg);
+        } else if (SSL_CTX_set_alpn_protos(ctx, cfg->ssl.alpn, cfg->ssl.alpn_len) != 0) {
+            goto fail;
+        }
+    }
     if (server) {
+        field = "ssl.cert / ssl.key";
         if (!server_credentials(ctx, cfg)) {
             goto fail;
+        }
+        SSL_CTX_set_timeout(ctx, cfg->ssl.session_timeout);
+        if (!cfg->ssl.reuse_session) {
+            SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+        }
+        if (!cfg->ssl.session_ticket || !cfg->ssl.reuse_session) {
+            SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
+#ifdef TLS1_3_VERSION
+            SSL_CTX_set_num_tickets(ctx, 0);
+#endif
         }
         if (cfg->ssl.prefer_server_cipher) {
             SSL_CTX_set_options(ctx, SSL_OP_CIPHER_SERVER_PREFERENCE);
         }
     } else if (cfg->ssl.verify) {
+        field = "ssl.cert (trusted CA)";
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
         const char *cert = cfg->ssl.cert;
         if (!(*cert ? SSL_CTX_load_verify_locations(ctx, cert, NULL)
@@ -74,7 +113,9 @@ SSL_CTX *tls_context_new(const config_t *cfg)
     return ctx;
 
 fail:
-    fprintf(stderr, "TLS configuration failed: %s\n", ERR_error_string(ERR_get_error(), NULL));
+    error = ERR_get_error();
+    fprintf(stderr, "TLS configuration failed for %s: %s\n", field,
+            error ? ERR_error_string(error, NULL) : "unsupported setting");
     SSL_CTX_free(ctx);
     return NULL;
 }

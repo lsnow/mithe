@@ -17,6 +17,7 @@
 #define UDP_TIMEOUT 60
 #define MAX_PASSWORDS 64
 #define HASH_HEX_LEN 56
+#define MAX_ALPN_OVERRIDES 16
 
 /* Simple connection pool */
 #define MAX_POOL_SIZE 3
@@ -72,7 +73,13 @@ typedef struct {
         char cipher[512];
         char cipher_tls13[256];
         char sni[256];
-        char alpn[256];
+        unsigned char alpn[1024];
+        unsigned int alpn_len;
+        struct {
+            char protocol[256];
+            uint16_t port;
+        } overrides[MAX_ALPN_OVERRIDES];
+        size_t override_count;
         bool reuse_session;
         bool session_ticket;
         long session_timeout;
@@ -84,6 +91,7 @@ typedef struct {
     } ssl;
     
     struct {
+        bool prefer_ipv4;
         bool no_delay;
         bool keep_alive;
         bool reuse_port;
@@ -194,6 +202,7 @@ typedef struct {
     struct resolver *resolver;
     connection_t *listener;
     int64_t accept_resume_ms;
+    bool listener_failed;
     int active_connections;
     int udp_sessions;
     int64_t next_expiry_ms;
@@ -258,7 +267,7 @@ int trojan_build_header(uint8_t *buf, const char *hash, const char *addr, uint16
 
 /* Epoll loop functions */
 int epoll_loop_init(server_context_t *ctx);
-void epoll_loop_run(server_context_t *ctx);
+int epoll_loop_run(server_context_t *ctx);
 void epoll_loop_cleanup(server_context_t *ctx);
 
 int64_t monotonic_ms(void);

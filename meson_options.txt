@@ -1,0 +1,2 @@
+option('systemd', type: 'boolean', value: false,
+       description: 'Install the systemd template and sysusers definition')

@@ -97,9 +97,8 @@ int main(int argc, char *argv[])
         LOG_FATAL("Failed to initialize");
     } else {
         LOG_INFO("Starting %s", config.run_type == RUN_CLIENT ? "client" : "server");
-        epoll_loop_run(&server_ctx);
+        status = epoll_loop_run(&server_ctx) == 0 ? 0 : 1;
         LOG_INFO("Shutting down...");
-        status = 0;
     }
     epoll_loop_cleanup(&server_ctx);
 cleanup:

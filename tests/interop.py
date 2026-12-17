@@ -1,0 +1,72 @@
+"""Cross-test two different Trojan binaries on loopback, never a public endpoint."""
+import argparse
+import os
+from pathlib import Path
+import socket
+import tempfile
+
+from loopback import HOST, associate, certificate, endpoint, proxy, receive
+
+
+def check_tcp(port, target):
+    data = os.urandom(65537)
+    with socket.create_connection((HOST, port), timeout=5) as sock:
+        sock.sendall(b'\x05\x01\x00')
+        assert receive(sock, 2) == b'\x05\x00'
+        sock.sendall(b'\x05\x01\x00' + endpoint(HOST, target.getsockname()[1]))
+        reply = receive(sock, 4)
+        assert reply[:3] == b'\x05\x00\x00', reply
+        receive(sock, {1: 6, 4: 18}[reply[3]])
+        sock.sendall(data)
+        with target.accept()[0] as dest:
+            dest.settimeout(5)
+            assert receive(dest, len(data)) == data
+            dest.sendall(data[::-1])
+            assert receive(sock, len(data)) == data[::-1]
+
+
+def check_udp(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as target, \
+            associate(port) as (_, source, relay):
+        target.bind((HOST, 0))
+        target.settimeout(5)
+        prefix = bytes(3) + endpoint(HOST, target.getsockname()[1])
+        for length in [16, 1200]:
+            data = os.urandom(length)
+            source.sendto(prefix + data, relay)
+            payload, sender = target.recvfrom(65535)
+            assert payload == data
+            target.sendto(payload, sender)
+            assert source.recv(65535) == prefix + data
+
+
+def run(directory, local, reference):
+    cert, key = certificate(directory)
+    with socket.socket() as target, socket.socket() as fallback:
+        target.bind((HOST, 0))
+        target.listen()
+        target.settimeout(5)
+        fallback.bind((HOST, 0))
+        fallback.listen()
+        for name, client_bin, server_bin in [('C client -> reference server', local, reference),
+                                             ('reference client -> C server', reference, local)]:
+            server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])
+            client_tls = dict(cert=cert, verify=True, verify_hostname=True, sni='localhost', alpn=['http/1.1'])
+            with proxy(directory, 'server', server_tls, fallback.getsockname()[1],
+                       binary=server_bin, probe_tls=True) as (server, _):
+                with proxy(directory, 'client', client_tls, server, binary=client_bin) as (port, _):
+                    check_tcp(port, target)
+                    print(f'{name}: TCP OK', flush=True)
+                    check_udp(port)
+                    print(f'{name}: UDP OK', flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('local', type=Path)
+    parser.add_argument('reference', type=Path, help='path to the original trojan-gfw executable')
+    args = parser.parse_args()
+    if args.local.samefile(args.reference):
+        parser.error('provide two different binaries')
+    with tempfile.TemporaryDirectory() as tmp:
+        run(Path(tmp), args.local.resolve(), args.reference.resolve())

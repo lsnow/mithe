@@ -160,6 +160,19 @@ void dial_cancel(server_context_t *ctx, connection_t *conn)
 void dial_retry(server_context_t *ctx, connection_t *conn)
 {
     struct dial *d = conn->dial;
+    if (ctx->config->tcp.prefer_ipv4 && !d->next && d->addresses.count > 1) {
+        /* Apply preference only to this TCP dial, never to the shared DNS cache. */
+        addresses_t ordered = {0};
+        for (int pass = 0; pass < 2; pass++) {
+            int family = pass ? AF_INET6 : AF_INET;
+            for (unsigned i = 0; i < d->addresses.count; i++) {
+                if (d->addresses.addr[i].ss_family == family) {
+                    ordered.addr[ordered.count++] = d->addresses.addr[i];
+                }
+            }
+        }
+        d->addresses = ordered;
+    }
     if (conn->fd >= 0) {
         epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
         close(conn->fd);

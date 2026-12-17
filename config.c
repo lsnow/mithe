@@ -121,9 +121,28 @@ static int read_ssl(sjson_node *obj, config_t *cfg)
         if (!strcmp(node->key, "alpn") && node->tag == SJSON_ARRAY) {
             sjson_node *item;
             sjson_foreach(item, node) {
-                if (item->tag != SJSON_STRING || !item->string_[0] || strlen(item->string_) > 255) {
+                size_t len = item->tag == SJSON_STRING ? strlen(item->string_) : 0;
+                if (!len || len > 255 || cfg->ssl.alpn_len + 1 + len > sizeof(cfg->ssl.alpn)) {
                     return invalid("ssl.alpn");
                 }
+                cfg->ssl.alpn[cfg->ssl.alpn_len++] = (unsigned char)len;
+                memcpy(cfg->ssl.alpn + cfg->ssl.alpn_len, item->string_, len);
+                cfg->ssl.alpn_len += len;
+            }
+            continue;
+        }
+        if (!strcmp(node->key, "alpn_port_override") && node->tag == SJSON_OBJECT) {
+            sjson_node *entry;
+            sjson_foreach(entry, node) {
+                size_t index = cfg->ssl.override_count;
+                if (cfg->run_type != RUN_SERVER || index == MAX_ALPN_OVERRIDES ||
+                    !entry->key[0] || strlen(entry->key) > 255 || !integer(entry, 1, 65535) ||
+                    sjson_find_member(node, entry->key) != entry) {
+                    return invalid("ssl.alpn_port_override");
+                }
+                strcpy(cfg->ssl.overrides[index].protocol, entry->key);
+                cfg->ssl.overrides[index].port = (uint16_t)entry->number_;
+                cfg->ssl.override_count++;
             }
             continue;
         }
@@ -147,9 +166,7 @@ static int read_tcp(sjson_node *obj, config_t *cfg)
         FLAG(cfg->tcp, reuse_port)
         FLAG(cfg->tcp, fast_open)
         NUMBER(cfg->tcp, fast_open_qlen, 0, INT_MAX)
-        if (!strcmp(node->key, "prefer_ipv4") && node->tag == SJSON_BOOL) {
-            continue;
-        }
+        FLAG(cfg->tcp, prefer_ipv4)
         return invalid("unknown tcp option");
     }
     return 0;
@@ -188,6 +205,18 @@ static int parse_config(sjson_node *root, config_t *cfg)
         if (node == mode || !strcmp(node->key, "password")) {
             continue;
         }
+        if (!strcmp(node->key, "mysql")) {
+            /* Accept upstream example files, never silently disable requested auth. */
+            sjson_node *enabled = sjson_find_member(node, "enabled");
+            if (!server || !enabled || enabled->tag != SJSON_BOOL || enabled->bool_) {
+                return invalid("mysql.enabled (MySQL authentication not supported)");
+            }
+            sjson_node *field;
+            sjson_foreach(field, node) {
+                if (sjson_find_member(node, field->key) != field) return invalid("duplicate mysql key");
+            }
+            continue;
+        }
         if (!strcmp(node->key, "ssl")) {
             if (read_ssl(node, cfg)) return -1;
             continue;
@@ -218,6 +247,14 @@ static int parse_config(sjson_node *root, config_t *cfg)
     struct in6_addr ip;
     if (inet_pton(AF_INET, cfg->local_addr, &ip) != 1 && inet_pton(AF_INET6, cfg->local_addr, &ip) != 1) {
         return invalid("local_addr");
+    }
+    /* Upstream uses remote_* for the server's fallback. Explicit target_*
+     * fields take precedence, independently of JSON key order. */
+    if (server && !sjson_find_member(root, "target_addr") && sjson_find_member(root, "remote_addr")) {
+        strcpy(cfg->target_addr, cfg->remote_addr);
+    }
+    if (server && !sjson_find_member(root, "target_port") && sjson_find_member(root, "remote_port")) {
+        cfg->target_port = cfg->remote_port;
     }
     if (!server && !cfg->remote_addr[0]) return invalid("remote_addr");
     if (server && !cfg->target_addr[0]) return invalid("target_addr");

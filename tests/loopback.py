@@ -30,7 +30,7 @@ def receive(sock, length):
 
 @contextmanager
 def proxy(directory, mode, tls, remote=443, listen=HOST, upstream=HOST, passwords=None,
-          binary=BINARY, stderr=None, **options):
+          binary=BINARY, stderr=None, probe_tls=False, **options):
     with socket.socket(socket.AF_INET6 if ':' in listen else socket.AF_INET) as reserve:
         reserve.bind((listen, 0))
         port = reserve.getsockname()[1]
@@ -44,7 +44,11 @@ def proxy(directory, mode, tls, remote=443, listen=HOST, upstream=HOST, password
         deadline = time.monotonic() + 4
         while proc.poll() is None and time.monotonic() < deadline:
             try:
-                with socket.create_connection((listen, port), timeout=1):
+                with socket.create_connection((listen, port), timeout=1) as probe:
+                    if probe_tls:
+                        context = ssl.create_default_context(cafile=tls['cert'])
+                        with context.wrap_socket(probe, server_hostname='localhost'):
+                            pass
                     break
             except ConnectionRefusedError:
                 time.sleep(.02)
@@ -277,6 +281,7 @@ def udp_wire(server, cert):
 def check_udp_client_wire(directory, cert, key):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
+    context.set_alpn_protocols(['http/1.1'])
     header = hashlib.sha224(b'loopback').hexdigest().encode() + b'\r\n\x03' + endpoint(HOST, 0) + b'\r\n'
     address = endpoint('udp.test', 1234)
     frame = address + b'\x00\x03\r\nabc'
@@ -285,6 +290,7 @@ def check_udp_client_wire(directory, cert, key):
         with listener.accept()[0] as raw:
             raw.settimeout(4)
             with context.wrap_socket(raw, server_side=True) as stream:
+                assert stream.selected_alpn_protocol() == 'http/1.1'
                 assert receive(stream, len(header)) == header
                 for _ in range(2):
                     assert receive(stream, len(frame)) == frame
@@ -296,7 +302,8 @@ def check_udp_client_wire(directory, cert, key):
         listener.listen()
         listener.settimeout(4)
         result = pool.submit(serve, listener)
-        with proxy(directory, 'client', dict(cert=cert, sni='localhost'), listener.getsockname()[1]) as (client, _):
+        tls = dict(cert=cert, sni='localhost', alpn=['h2', 'http/1.1'])
+        with proxy(directory, 'client', tls, listener.getsockname()[1]) as (client, _):
             with associate(client) as (_, source, relay):
                 packet = bytes(3) + address + b'abc'
                 for _ in range(2):

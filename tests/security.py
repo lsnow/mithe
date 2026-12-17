@@ -22,6 +22,7 @@ def config_checks(directory, cert, key):
                                 stdin=subprocess.DEVNULL, timeout=4)
         assert result.returncode == (0 if valid else 1), result.stderr
         assert b'not-for-logs' not in result.stderr
+        assert b'\x1b[' not in result.stderr, 'ANSI colors in redirected log'
 
     base = dict(run_type='client', remote_addr=HOST, password=['not-for-logs'])
     validate(base, True)
@@ -39,8 +40,12 @@ def config_checks(directory, cert, key):
     validate(json.dumps(base) + '\x00{}')
     validate('{' + ' ' * 65536 + '}')
     example = json.loads((Path(__file__).resolve().parents[1] / 'server.json.example').read_text())
-    example['ssl'].update(cert=cert, key=key)
+    example['ssl'].update(cert=cert, key=key, alpn_port_override={'h2': 81})
+    example['mysql'] = dict(enabled=False, server_addr=HOST, database='trojan')
     validate(example, True)
+    validate({**example, 'mysql': {'enabled': True}})
+    validate({**example, 'ssl': {**example['ssl'], 'alpn_port_override': {'h2': 65536}}})
+    validate({**example, 'ssl': {**example['ssl'], 'alpn': ['x' * 256]}})
     encrypted = str(directory / 'encrypted.key')
     subprocess.run(['openssl', 'pkey', '-in', key, '-aes-256-cbc', '-passout', 'pass:test-only',
                     '-out', encrypted], check=True)
@@ -59,6 +64,29 @@ def greeting(port):
     sock.sendall(b'\x05\x01\x00')
     assert receive(sock, 2) == b'\x05\x00'
     return sock
+
+
+def check_server_options(directory, cert, key):
+    with socket.socket() as default, socket.socket() as override:
+        for listener in (default, override):
+            listener.bind((HOST, 0))
+            listener.listen()
+            listener.settimeout(3)
+        tls = dict(cert=cert, key=key, alpn=['h2', 'http/1.1'],
+                   alpn_port_override={'h2': override.getsockname()[1]})
+        with proxy(directory, 'server', tls, default.getsockname()[1]) as (server, _):
+            for offered, selected, listener in [(['http/1.1'], 'http/1.1', default),
+                                                 (['http/1.1', 'h2'], 'h2', override),
+                                                 (['other'], None, default)]:
+                context = ssl.create_default_context(cafile=cert)
+                context.set_alpn_protocols(offered)
+                with socket.create_connection((HOST, server), timeout=3) as raw, \
+                        context.wrap_socket(raw, server_hostname='localhost') as stream:
+                    assert stream.selected_alpn_protocol() == selected
+                    stream.sendall(b'test')
+                    with listener.accept()[0] as dest:
+                        dest.settimeout(3)
+                        assert receive(dest, 4) == b'test'
 
 
 def check_limits(directory):
@@ -151,5 +179,6 @@ with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     crt, pem = certificate(work)
     config_checks(work, crt, pem)
+    check_server_options(work, crt, pem)
     check_limits(work)
     check_auth_and_shutdown(work, crt, pem)
