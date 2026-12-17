@@ -28,13 +28,13 @@ def receive(sock, length):
 
 
 @contextmanager
-def proxy(directory, mode, tls, remote=0, listen=HOST, upstream=HOST, **timeouts):
+def proxy(directory, mode, tls, remote=443, listen=HOST, upstream=HOST, passwords=None, **options):
     with socket.socket(socket.AF_INET6 if ':' in listen else socket.AF_INET) as reserve:
         reserve.bind((listen, 0))
         port = reserve.getsockname()[1]
     config = dict(run_type=mode, local_addr=listen, local_port=port,
-                  remote_addr=upstream, remote_port=remote, password=['loopback'],
-                  ssl=tls, pool_size=1, log_level=2, **timeouts)
+                  remote_addr=upstream, remote_port=remote, password=passwords or ['loopback'],
+                  ssl=tls, pool_size=1, log_level=2, **options)
     path = directory / (mode + '.json')
     path.write_text(json.dumps(config))
     proc = subprocess.Popen([BINARY, '-c', path])
@@ -348,12 +348,17 @@ def check_udp_dns(client):
         assert not select.select([target], [], [], 1.2)[0]
 
 
-def run(directory, target):
+def certificate(directory):
     cert, key = str(directory / 'cert.pem'), str(directory / 'key.pem')
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
                     '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
                     '-days', '1', '-keyout', key, '-out', cert], check=True,
                    stderr=subprocess.DEVNULL)
+    return cert, key
+
+
+def run(directory, target):
+    cert, key = certificate(directory)
     if '--udp' in sys.argv:
         check_udp(directory, cert, key)
         return
@@ -397,8 +402,9 @@ def run(directory, target):
     check_timeouts(directory, target, cert, key)
 
 
-with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
-    listener.bind((HOST, 0))
-    listener.listen()
-    listener.settimeout(4)
-    run(Path(tmp), listener)
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+        listener.bind((HOST, 0))
+        listener.listen()
+        listener.settimeout(4)
+        run(Path(tmp), listener)

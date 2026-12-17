@@ -6,13 +6,10 @@
 
 int trojan_parse_header(const uint8_t *data,
                         size_t len,
-                        const char *password,
+                        const config_t *cfg,
                         char *addr, uint16_t *port,
                         size_t *consumed, uint8_t *command)
 {
-    char expected_hash[57];
-    sha224_hash((const uint8_t *)password, strlen(password), expected_hash);
-
     if (len < 56 + 2) {
         /* Wait for a full credential before comparing it. */
         for (size_t i = 0; i < len && i < 56; i++) {
@@ -22,8 +19,14 @@ int trojan_parse_header(const uint8_t *data,
         }
         return 1;
     }
-    if (CRYPTO_memcmp(data, expected_hash, 56) != 0)
+    /* Check every configured digest, regardless of which entry matches. */
+    int matched = 0;
+    for (size_t i = 0; i < cfg->password_count; i++) {
+        matched |= CRYPTO_memcmp(data, cfg->password_hashes[i], HASH_HEX_LEN) == 0;
+    }
+    if (!matched) {
         return -1;
+    }
 
     size_t pos = 56;
     if (data[pos] != '\r' || data[pos + 1] != '\n')
@@ -93,11 +96,8 @@ int trojan_parse_header(const uint8_t *data,
     return 0;
 }
 
-int trojan_build_header(uint8_t *buf, const char *password, const char *addr, uint16_t port, uint8_t cmd)
+int trojan_build_header(uint8_t *buf, const char *hash, const char *addr, uint16_t port, uint8_t cmd)
 {
-    char hash[57];
-    sha224_hash((const uint8_t *)password, strlen(password), hash);
-
     size_t pos = 0;
     memcpy(buf + pos, hash, 56);
     pos += 56;

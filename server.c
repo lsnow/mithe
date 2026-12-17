@@ -13,19 +13,6 @@ int server_init(server_context_t *ctx)
         LOG_ERROR("Failed to create listening socket: %s", strerror(errno));
         return -1;
     }
-    ctx->ssl_ctx = SSL_CTX_new(TLS_server_method());
-    if (!ctx->ssl_ctx || !SSL_CTX_use_certificate_chain_file(ctx->ssl_ctx, cfg->ssl.cert) ||
-        !SSL_CTX_use_PrivateKey_file(ctx->ssl_ctx, cfg->ssl.key, SSL_FILETYPE_PEM) ||
-        !SSL_CTX_check_private_key(ctx->ssl_ctx)) {
-        LOG_ERROR("Server TLS configuration failed: %s", ERR_error_string(ERR_get_error(), NULL));
-        return -1;
-    }
-    if (cfg->ssl.partial_write) {
-        SSL_CTX_set_mode(ctx->ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
-    }
-    if (cfg->ssl.accept_moving_write_buffer) {
-        SSL_CTX_set_mode(ctx->ssl_ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    }
     connection_t *listener = connection_new(ctx->listen_fd, CONN_TYPE_SERVER);
     if (!listener || connection_register(ctx, listener, EPOLLIN) < 0) {
         return -1;
@@ -36,7 +23,7 @@ int server_init(server_context_t *ctx)
 
 void server_handle_accept(server_context_t *ctx)
 {
-    int fd = accept4(ctx->listen_fd, NULL, NULL, SOCK_NONBLOCK);
+    int fd = accept_inbound(ctx, NULL, NULL);
     if (fd < 0) {
         return;
     }
@@ -51,6 +38,7 @@ void server_handle_accept(server_context_t *ctx)
         return;
     }
     SSL_set_accept_state(conn->ssl);
+    conn->inbound = true;
     conn->state = CONN_STATE_HANDSHAKING;
     connection_register(ctx, conn, EPOLLIN | EPOLLOUT | EPOLLET);
 }
@@ -68,7 +56,7 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
     }
     size_t consumed = 0;
     uint8_t command;
-    int ret = trojan_parse_header(buffer_read_ptr(in), avail, ctx->config->password,
+    int ret = trojan_parse_header(buffer_read_ptr(in), avail, ctx->config,
                                   conn->dest_addr, &conn->dest_port, &consumed, &command);
     if (ret > 0) {
         return; /* Incomplete header, wait for another TLS record. */

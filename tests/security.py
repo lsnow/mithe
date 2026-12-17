@@ -1,0 +1,155 @@
+"""Local configuration, authentication, admission and shutdown checks."""
+from contextlib import closing
+import json
+from pathlib import Path
+import resource
+import select
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+
+from loopback import BINARY, HOST, associate, certificate, proxy, receive, tunnel
+
+
+def config_checks(directory, cert, key):
+    path = directory / 'validate.json'
+
+    def validate(config, valid=False):
+        path.write_text(config if isinstance(config, str) else json.dumps(config))
+        result = subprocess.run([BINARY, '-t', '-c', path], capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=4)
+        assert result.returncode == (0 if valid else 1), result.stderr
+        assert b'not-for-logs' not in result.stderr
+
+    base = dict(run_type='client', remote_addr=HOST, password=['not-for-logs'])
+    validate(base, True)
+    for fields in [dict(run_type='other'), dict(remote_addr=''), dict(local_addr='invalid'),
+                   dict(local_port=0), dict(remote_port=65536), dict(idle_timeout=-1),
+                   dict(log_level=1.5), dict(max_connections=0), dict(max_udp_sessions=-1),
+                   dict(shutdown_timeout='3'), dict(password=[]), dict(password='not-for-logs'),
+                   dict(password=['a', '']), dict(password=['x'] * 65), dict(password=['a' * 256]),
+                   dict(ssl=[]), dict(tcp={'no_delay': 1}), dict(ssl={'verify': 'false'}),
+                   dict(ssl={'min_version': '1.1'}), dict(ssl={'cipher': 'invalid'}),
+                   dict(ssl={'cipher_tls13': 'invalid'}), dict(ssl={'cert': '/missing/ca.pem'}),
+                   dict(ssl={'verfiy': False}), dict(run_type='server')]:
+        validate({**base, **fields})
+    validate('{"run_type":"client","remote_addr":"a","password":["a"],"password":["b"]}')
+    validate(json.dumps(base) + '\x00{}')
+    validate('{' + ' ' * 65536 + '}')
+    example = json.loads((Path(__file__).resolve().parents[1] / 'server.json.example').read_text())
+    example['ssl'].update(cert=cert, key=key)
+    validate(example, True)
+    encrypted = str(directory / 'encrypted.key')
+    subprocess.run(['openssl', 'pkey', '-in', key, '-aes-256-cbc', '-passout', 'pass:test-only',
+                    '-out', encrypted], check=True)
+    example['ssl'].update(key=encrypted, key_password='wrong')
+    validate(example)
+    example['ssl']['key_password'] = 'test-only'
+    validate(example, True)
+    other = str(directory / 'other.key')
+    subprocess.run(['openssl', 'genrsa', '-out', other, '2048'], check=True, stderr=subprocess.DEVNULL)
+    example['ssl'].update(key=other, key_password='')
+    validate(example)
+
+
+def greeting(port):
+    sock = socket.create_connection((HOST, port), timeout=4)
+    sock.sendall(b'\x05\x01\x00')
+    assert receive(sock, 2) == b'\x05\x00'
+    return sock
+
+
+def check_limits(directory):
+    with proxy(directory, 'client', {}, max_connections=2) as (port, _):
+        with closing(greeting(port)), closing(greeting(port)):
+            with socket.create_connection((HOST, port), timeout=2) as extra:
+                assert extra.recv(1) == b''
+        time.sleep(.1)
+        with closing(greeting(port)):
+            pass
+
+    # Force EMFILE only in the test child. No accepted fd can fit below 3.
+    with proxy(directory, 'client', {}) as (port, proc):
+        previous = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)
+        resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (3, previous[1]))
+        with socket.create_connection((HOST, port), timeout=4) as queued:
+            queued.sendall(b'\x05\x01\x00')
+            assert not select.select([queued], [], [], .2)[0]
+            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, previous)
+            assert receive(queued, 2) == b'\x05\x00'
+
+
+def check_auth_and_shutdown(directory, cert, key):
+    server_tls = dict(cert=cert, key=key, min_version='1.3', cipher_tls13='TLS_AES_128_GCM_SHA256')
+    client_tls = dict(cert=cert, sni='localhost')
+    with socket.socket() as fallback:
+        fallback.bind((HOST, 0))
+        fallback.listen()
+        fallback.settimeout(3)
+        with proxy(directory, 'server', server_tls, passwords=['primary', 'secondary'],
+                   target_addr=HOST, target_port=fallback.getsockname()[1]) as (server, _):
+            check_server(directory, cert, client_tls, server, fallback)
+
+    with proxy(directory, 'client', {}, shutdown_timeout=1) as (port, proc):
+        with closing(greeting(port)) as held:
+            start = time.monotonic()
+            proc.terminate()
+            assert held.recv(1) == b''
+            assert proc.wait(timeout=2) == 0
+            assert .9 <= time.monotonic() - start < 3
+
+
+def check_server(directory, cert, client_tls, server, fallback):
+    with socket.socket() as target:
+        target.bind((HOST, 0))
+        target.listen()
+        target.settimeout(3)
+        context = ssl.create_default_context(cafile=cert)
+        with socket.create_connection((HOST, server), timeout=3) as raw, \
+                context.wrap_socket(raw, server_hostname='localhost') as stream:
+            assert stream.cipher()[0] == 'TLS_AES_128_GCM_SHA256'
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
+        with socket.create_connection((HOST, server), timeout=3) as raw:
+            try:
+                context.wrap_socket(raw, server_hostname='localhost')
+            except ssl.SSLError:
+                pass
+            else:
+                raise AssertionError('TLS 1.2 accepted below configured minimum')
+        with proxy(directory, 'client', client_tls, server, passwords=['not-authorized']) as (port, _):
+            with closing(greeting(port)) as sock:
+                sock.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(HOST) + target.getsockname()[1].to_bytes(2, 'big'))
+                assert receive(sock, 10)[:2] == b'\x05\x00'
+                with fallback.accept()[0]:
+                    assert not select.select([target], [], [], .1)[0]
+        with proxy(directory, 'client', client_tls, server, passwords=['primary', 'unused']) as (port, _):
+            with tunnel(port, target) as (sock, dest):
+                sock.sendall(b'first')
+                assert receive(dest, 5) == b'first'
+        with proxy(directory, 'client', client_tls, server, passwords=['secondary'],
+                   max_udp_sessions=1) as (port, process):
+            with associate(port):
+                with closing(greeting(port)) as second:
+                    second.sendall(b'\x05\x03\x00\x01' + bytes(6))
+                    assert receive(second, 10)[:2] == b'\x05\x01'
+            time.sleep(.1)
+            with associate(port):
+                pass
+            with tunnel(port, target) as (sock, dest):
+                process.terminate()
+                time.sleep(.1)
+                sock.sendall(b'drain')
+                assert receive(dest, 5) == b'drain'
+                dest.sendall(b'done')
+                assert receive(sock, 4) == b'done'
+            assert process.wait(timeout=3) == 0
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    crt, pem = certificate(work)
+    config_checks(work, crt, pem)
+    check_limits(work)
+    check_auth_and_shutdown(work, crt, pem)

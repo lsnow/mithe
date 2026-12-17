@@ -32,8 +32,41 @@ int epoll_loop_init(server_context_t *ctx)
     return 0;
 }
 
+static void watch_listener(server_context_t *ctx, bool enabled)
+{
+    struct epoll_event ev = { .events = enabled ? EPOLLIN : 0, .data.ptr = ctx->listener };
+    if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, ctx->listen_fd, &ev) < 0) {
+        LOG_ERROR("Cannot update listener: %s", strerror(errno));
+        ctx->running = -1;
+    }
+}
+
+int accept_inbound(server_context_t *ctx, struct sockaddr *addr, socklen_t *len)
+{
+    int fd = accept4(ctx->listen_fd, addr, len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) {
+        if (errno == EMFILE || errno == ENFILE) {
+            /* A level-triggered listener stays readable while the queue is full. */
+            LOG_WARN("Descriptor limit reached; pausing accept for one second");
+            watch_listener(ctx, false);
+            ctx->accept_resume_ms = monotonic_ms() + 1000;
+        }
+        return -1;
+    }
+    if (ctx->active_connections >= ctx->config->max_connections) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events)
 {
+    if (conn->inbound) {
+        ctx->active_connections++;
+    } else if (conn->fd >= 0 && conn->fd == ctx->listen_fd) {
+        ctx->listener = conn;
+    }
     conn->next = ctx->connections;
     if (conn->next) {
         conn->next->prev = conn;
@@ -125,8 +158,25 @@ void epoll_loop_run(server_context_t *ctx)
 {
     struct epoll_event events[MAX_EVENTS];
     int64_t sweep = monotonic_ms() + SWEEP_MS;
-    while (ctx->running) {
-        int64_t wait = sweep - monotonic_ms();
+    int64_t deadline = 0;
+    while (ctx->running >= 0) {
+        if (!ctx->running && ctx->listener) {
+            deadline = monotonic_ms() + (int64_t)ctx->config->shutdown_timeout * 1000;
+            connection_close(ctx->listener, ctx);
+            release_retired(ctx);
+        }
+        int64_t before = monotonic_ms();
+        if (deadline && (!ctx->active_connections || before >= deadline)) {
+            break;
+        }
+        if (ctx->listener && ctx->accept_resume_ms && before >= ctx->accept_resume_ms) {
+            ctx->accept_resume_ms = 0;
+            watch_listener(ctx, true);
+        }
+        int64_t wait = sweep - before;
+        if (deadline && wait > deadline - before) {
+            wait = deadline - before;
+        }
         int nfds = epoll_wait(ctx->epoll_fd, events, MAX_EVENTS, wait > 0 ? (int)wait : 0);
         if (nfds < 0 && errno != EINTR) {
             LOG_ERROR("epoll_wait: %s", strerror(errno));
@@ -158,7 +208,10 @@ void epoll_loop_run(server_context_t *ctx)
                 }
                 dial_cancel(ctx, conn);
             }
-            if (conn->fd == ctx->listen_fd) {
+            if (conn == ctx->listener) {
+                if (ctx->running != 1 || ctx->accept_resume_ms) {
+                    continue;
+                }
                 if (ctx->config->run_type == RUN_CLIENT) {
                     client_handle_accept(ctx);
                 } else {

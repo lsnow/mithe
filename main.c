@@ -7,10 +7,10 @@
 
 static server_context_t server_ctx;
 
-void signal_handler(int sig)
+static void signal_handler(int sig)
 {
     (void)sig;
-    server_ctx.running = false;
+    server_ctx.running = server_ctx.running > 0 ? 0 : -1;
 }
 
 void print_usage(const char *prog)
@@ -49,35 +49,37 @@ int main(int argc, char *argv[])
     }
 
     // Load config
-    config_t config;
+    config_t config = {0};
+    int status = 1;
     if (config_load(config_file, &config) < 0) {
         fprintf(stderr, "Failed to load config: %s\n", config_file);
-        return 1;
+        goto cleanup;
     }
 
     log_init(config.log_level);
 
     LOG_INFO("Welcome to trojan %s", TROJAN_VERSION);
 
-    if (test_config) {
-        LOG_INFO("Config file looks good");
-        return 0;
-    }
-
-    // Setup signal handlers
-    signal(SIGPIPE, SIG_IGN);
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
-
-    // Initialize server context
-    memset(&server_ctx, 0, sizeof(server_ctx));
     server_ctx.config = &config;
+    server_ctx.ssl_ctx = tls_context_new(&config);
+    OPENSSL_cleanse(config.ssl.key_password, sizeof(config.ssl.key_password));
+    if (!server_ctx.ssl_ctx) {
+        goto cleanup;
+    }
+    if (test_config) {
+        LOG_INFO("Configuration and TLS credentials validated");
+        status = 0;
+        goto cleanup;
+    }
+    signal(SIGPIPE, SIG_IGN);
 
     // Initialize epoll
     if (epoll_loop_init(&server_ctx) < 0) {
         LOG_FATAL("Failed to initialize epoll");
-        return 1;
+        goto cleanup;
     }
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
 
     // Initialize client or server
     int ret;
@@ -89,24 +91,15 @@ int main(int argc, char *argv[])
 
     if (ret < 0) {
         LOG_FATAL("Failed to initialize");
-        epoll_loop_cleanup(&server_ctx);
-        SSL_CTX_free(server_ctx.ssl_ctx);
-        return 1;
+    } else {
+        LOG_INFO("Starting %s", config.run_type == RUN_CLIENT ? "client" : "server");
+        epoll_loop_run(&server_ctx);
+        LOG_INFO("Shutting down...");
+        status = 0;
     }
-
-    LOG_INFO("Starting %s", config.run_type == RUN_CLIENT ? "client" : "server");
-
-    // Run event loop
-    epoll_loop_run(&server_ctx);
-
-    LOG_INFO("Shutting down...");
-
-    // Cleanup
     epoll_loop_cleanup(&server_ctx);
-
-    if (server_ctx.ssl_ctx) {
-        SSL_CTX_free(server_ctx.ssl_ctx);
-    }
-
-    return 0;
+cleanup:
+    SSL_CTX_free(server_ctx.ssl_ctx);
+    OPENSSL_cleanse(&config, sizeof(config));
+    return status;
 }

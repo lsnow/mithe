@@ -15,6 +15,8 @@
 #define DEFAULT_BACKLOG 128
 #define UDP_BUFFER_SIZE 65535
 #define UDP_TIMEOUT 60
+#define MAX_PASSWORDS 64
+#define HASH_HEX_LEN 56
 
 /* Simple connection pool */
 #define MAX_POOL_SIZE 3
@@ -42,7 +44,8 @@ typedef struct {
     uint16_t remote_port;
     char target_addr[256];
     uint16_t target_port;
-    char password[256];
+    char password_hashes[MAX_PASSWORDS][HASH_HEX_LEN + 1];
+    size_t password_count;
     log_level_t log_level;
     
     int dns_timeout;
@@ -51,6 +54,9 @@ typedef struct {
     int handshake_timeout;
     int idle_timeout;
     int udp_timeout;
+    int max_connections;
+    int max_udp_sessions;
+    int shutdown_timeout;
 
     /* Connection pool config: enabled when pool_size > 1 */
     int pool_size;  /* Default: 3, set to 1 to disable pool */
@@ -58,6 +64,8 @@ typedef struct {
     struct {
         bool verify;
         bool verify_hostname;
+        bool prefer_server_cipher;
+        int min_version;
         char cert[512];
         char key[512];
         char key_password[256];
@@ -158,6 +166,7 @@ typedef struct connection {
     conn_state_t state;
     int64_t activity_ms;
     struct dial *dial;
+    bool inbound;
     bool read_eof;
     bool write_closed;
     SSL *ssl;
@@ -185,6 +194,10 @@ typedef struct {
     connection_t *connections;
     connection_t *retired;
     struct resolver *resolver;
+    connection_t *listener;
+    int64_t accept_resume_ms;
+    int active_connections;
+    int udp_sessions;
     volatile sig_atomic_t running;
 } server_context_t;
 
@@ -217,6 +230,7 @@ typedef struct simple_session {
 
 /* Config functions */
 int config_load(const char *filename, config_t *config);
+SSL_CTX *tls_context_new(const config_t *cfg);
 
 /* Log functions */
 void log_init(log_level_t level);
@@ -235,9 +249,9 @@ int socks5_parse_request(const uint8_t *data, size_t len, char *addr, uint16_t *
 int socks5_build_response(uint8_t *buf, uint8_t rep, const char *addr, uint16_t port);
 
 /* Trojan protocol functions */
-int trojan_parse_header(const uint8_t *data, size_t len, const char *password, char *addr,
+int trojan_parse_header(const uint8_t *data, size_t len, const config_t *cfg, char *addr,
                         uint16_t *port, size_t *consumed, uint8_t *cmd);
-int trojan_build_header(uint8_t *buf, const char *password, const char *addr, uint16_t port, uint8_t cmd);
+int trojan_build_header(uint8_t *buf, const char *hash, const char *addr, uint16_t port, uint8_t cmd);
 
 /* Epoll loop functions */
 int epoll_loop_init(server_context_t *ctx);
@@ -246,6 +260,7 @@ void epoll_loop_cleanup(server_context_t *ctx);
 
 int64_t monotonic_ms(void);
 int connection_watch(server_context_t *ctx, connection_t *conn, uint32_t events);
+int accept_inbound(server_context_t *ctx, struct sockaddr *addr, socklen_t *len);
 int resolver_init(server_context_t *ctx);
 void resolver_cleanup(server_context_t *ctx);
 void resolver_dispatch(server_context_t *ctx);

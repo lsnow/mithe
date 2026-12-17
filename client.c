@@ -20,27 +20,6 @@ int client_init(server_context_t *ctx)
                   cfg->local_addr, cfg->local_port, strerror(errno));
         return -1;
     }
-    ctx->ssl_ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx->ssl_ctx) {
-        LOG_ERROR("Failed to create SSL context: %s", ERR_error_string(ERR_get_error(), NULL));
-        return -1;
-    }
-    if (cfg->ssl.verify) {
-        SSL_CTX_set_verify(ctx->ssl_ctx, SSL_VERIFY_PEER, NULL);
-        const char *cert = cfg->ssl.cert;
-        int ok = *cert ? SSL_CTX_load_verify_locations(ctx->ssl_ctx, cert, NULL)
-                       : SSL_CTX_set_default_verify_paths(ctx->ssl_ctx);
-        if (!ok) {
-            LOG_ERROR("Cannot load trusted certificates: %s", ERR_error_string(ERR_get_error(), NULL));
-            return -1;
-        }
-    }
-    if (cfg->ssl.partial_write) {
-        SSL_CTX_set_mode(ctx->ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
-    }
-    if (cfg->ssl.accept_moving_write_buffer) {
-        SSL_CTX_set_mode(ctx->ssl_ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    }
     connection_t *listener = connection_new(ctx->listen_fd, CONN_TYPE_CLIENT);
     if (!listener || connection_register(ctx, listener, EPOLLIN) < 0) {
         return -1;
@@ -53,8 +32,7 @@ void client_handle_accept(server_context_t *ctx)
 {
     struct sockaddr_storage client_addr;
     socklen_t addr_len = sizeof(client_addr);
-    int client_fd = accept4(ctx->listen_fd, (struct sockaddr *)&client_addr, &addr_len,
-                            SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int client_fd = accept_inbound(ctx, (struct sockaddr *)&client_addr, &addr_len);
     if (client_fd < 0) {
         return;
     }
@@ -63,6 +41,7 @@ void client_handle_accept(server_context_t *ctx)
         close(client_fd);
         return;
     }
+    conn->inbound = true;
     conn->state = CONN_STATE_SOCKS5_AUTH;
     if (connection_register(ctx, conn, EPOLLIN | EPOLLOUT | EPOLLET) < 0) {
         return;
@@ -166,7 +145,7 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
     }
     connection_t *local = conn->peer;
     bool udp = local->state == CONN_STATE_SOCKS5_UDP;
-    int len = trojan_build_header(buffer_write_ptr(&conn->tx_buf), ctx->config->password,
+    int len = trojan_build_header(buffer_write_ptr(&conn->tx_buf), ctx->config->password_hashes[0],
                                   local->dest_addr, local->dest_port,
                                   udp ? SOCKS5_CMD_UDP_ASSOCIATE : SOCKS5_CMD_CONNECT);
     buffer_advance_write(&conn->tx_buf, len);

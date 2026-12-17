@@ -10,7 +10,7 @@ A high-performance Trojan proxy implementation in C using epoll for event-driven
 - **Async I/O**: Non-blocking connect and batch I/O processing for high performance
 - **Client and Server Modes**: Run as either a SOCKS5-to-Trojan client or a Trojan server
 - **Minimal Dependencies**: Only requires OpenSSL as a third-party library
-- **Configuration Compatible**: Uses the same JSON configuration format as the original trojan-gfw
+- **Configuration**: Uses a validated subset of the original trojan-gfw JSON format
 - **Fallback Support**: Server can redirect non-Trojan traffic to a fallback HTTP server
 
 ## Build
@@ -126,6 +126,32 @@ substitution is never linked into the installed binary.
 }
 ```
 
+### Authentication, TLS and limits
+
+`run_type` must be `client` or `server`. Supply a `password` array of 1–64
+nonempty strings, each up to 255 bytes. The client sends the first entry; the
+server accepts any entry. Treat the precomputed SHA-224 digests as credentials.
+The client requires `remote_addr`. The server requires `ssl.cert` (PEM chain)
+and `ssl.key` (matching PEM key). Use `ssl.key_password` for an encrypted key;
+no interactive prompt is used.
+
+`ssl.min_version` defaults to `"1.2"`; set it to `"1.3"` for TLS 1.3 only.
+`ssl.cipher` controls TLS 1.2, and `ssl.cipher_tls13` controls TLS 1.3. Omit
+these fields to use OpenSSL's defaults. TLS 1.3 settings require OpenSSL 1.1.1
+or newer. Client certificate-chain and hostname verification default to on.
+
+| Top-level option | Default | Behavior |
+| --- | ---: | --- |
+| `max_connections` | 4096 | Maximum accepted sessions, including handshakes. Outbound sockets do not count twice. |
+| `max_udp_sessions` | 256 | Additional per-process limit on UDP associations. Zero disables UDP. |
+| `shutdown_timeout` | 2 | Seconds to drain existing connections after SIGINT/SIGTERM. Zero closes immediately. |
+
+A second shutdown signal ends draining early. Shutdown still waits for running
+system resolver calls. On descriptor exhaustion the listener pauses for one
+second while established connections continue to run. Each UDP association
+allocates two fixed frame buffers (about 129 KiB total) plus endpoint metadata;
+these limits are not a cap on process RSS or kernel socket buffers.
+
 ### Addressing and timeouts
 
 Use a numeric IPv4 or IPv6 address for `local_addr` (for example `127.0.0.1`
@@ -203,6 +229,12 @@ The server will listen on `0.0.0.0:443` for Trojan connections.
 ```bash
 ./trojan -t -c config.json
 ```
+
+This validates field types, ranges, duplicate and unknown keys, and loads the
+TLS configuration without binding sockets. Configuration files are limited to
+64 KiB. Replace the server example's certificate and key placeholders before
+running `-t`. The check does not connect to the remote server or verify that
+its identity matches the client configuration.
 
 ### Show Version
 

@@ -73,10 +73,14 @@ void udp_cleanup(connection_t *tls)
 
 int udp_start(server_context_t *ctx, connection_t *tls)
 {
+    if (ctx->udp_sessions >= ctx->config->max_udp_sessions) {
+        return -1;
+    }
     struct udp_session *s = tls->udp = calloc(1, sizeof(*s));
     if (!s) {
         return -1;
     }
+    ctx->udp_sessions++;
     s->sockets[0] = s->sockets[1] = -1;
     tls->state = CONN_STATE_UDP_TUNNEL;
     tls->activity_ms = monotonic_ms();

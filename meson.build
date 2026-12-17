@@ -34,11 +34,11 @@ trojan_exe = executable('trojan',
     install_dir : get_option('bindir')
 )
 
-foreach mode : ['client', 'server']
-    test(mode + ' config', trojan_exe, args : ['-t', '-c', files(mode + '.json.example')[0]])
-endforeach
+test('client config', trojan_exe, args : ['-t', '-c', files('client.json.example')[0]])
 python = find_program('python3', required : false)
 if python.found() and find_program('openssl', required : false).found()
+    test('Config, TLS and resource limits', python,
+        args : ['-B', files('tests/security.py')[0], trojan_exe])
     loopback = files('tests/loopback.py')[0]
     test('TCP loopback', python, args : [loopback, trojan_exe])
     test('UDP loopback and framing', python, args : [loopback, trojan_exe, '--udp'])

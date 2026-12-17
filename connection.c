@@ -62,11 +62,18 @@ void connection_close(connection_t *conn, server_context_t *ctx)
         return;
     }
     conn->state = CONN_STATE_CLOSING;
+    if (conn->inbound) {
+        ctx->active_connections--;
+    }
+    if (conn->udp) {
+        ctx->udp_sessions--;
+    }
     dial_cancel(ctx, conn);
     if (conn->fd >= 0) {
         epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
         if (conn->fd == ctx->listen_fd) {
             ctx->listen_fd = -1;
+            ctx->listener = NULL;
         }
     }
     if (conn->prev) {
