@@ -65,6 +65,19 @@ int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool j
         { "udp_limit", ctx->config->max_udp_sessions },
         COUNTER(tls_ok), COUNTER(tls_failed), COUNTER(verify_failed),
         COUNTER(tls_offered), COUNTER(tls_resumed), { "tls_full", ctx->tls_ok - ctx->tls_resumed },
+        COUNTER(tls12), COUNTER(tls13), COUNTER(tls_version_other),
+#define SUITE_STAT(id, name) COUNTER(name),
+        TLS_SUITE_COUNTERS(SUITE_STAT)
+#undef SUITE_STAT
+        COUNTER(suite_other),
+        COUNTER(tls_aes128_gcm), COUNTER(tls_aes256_gcm), COUNTER(tls_chacha20), COUNTER(tls_cipher_other),
+        COUNTER(group_x25519), COUNTER(group_p256), COUNTER(group_p384), COUNTER(group_x25519_mlkem768),
+        COUNTER(group_other), COUNTER(group_unknown), COUNTER(verify_expired), COUNTER(verify_future),
+        COUNTER(verify_name), COUNTER(verify_other), COUNTER(peer_expiring),
+        { "server_cert_remaining_s", ctx->config->run_type == RUN_SERVER ? tls_cert_remaining(ctx->ssl_ctx) : 0 },
+        { "verify_chain_enabled", ctx->config->run_type == RUN_CLIENT && ctx->config->ssl.verify },
+        { "verify_name_enabled", ctx->config->run_type == RUN_CLIENT && ctx->config->ssl.verify &&
+                                 ctx->config->ssl.verify_hostname },
         COUNTER(fallbacks), COUNTER(dns_queries), COUNTER(dns_hits), COUNTER(dns_failed),
         COUNTER(dns_timeouts), COUNTER(dns_full), COUNTER(connect_failed), COUNTER(connect_retries),
         COUNTER(fd_pauses), COUNTER(udp_rejected), COUNTER(reloads), COUNTER(reload_failed),

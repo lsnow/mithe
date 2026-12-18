@@ -65,6 +65,7 @@ $(OBJDIR)/test-tfo: $(OBJS) $(OBJDIR)/tests/mock_tfo.o sources.txt
 test: all $(OBJDIR)/test-dns $(OBJDIR)/test-tfo $(if $(filter 1,$(WITH_WEB)),test-web)
 	./$(TARGET) -t -c client.json.example
 	python3 -B tests/security.py ./$(TARGET)
+	python3 -B tests/tls_policy.py ./$(TARGET)
 	python3 -B tests/reload.py ./$(TARGET)
 	python3 -B tests/control.py ./$(TARGET)
 	python3 -B tests/ctl.py ./$(TARGET) ./trojan-ctl

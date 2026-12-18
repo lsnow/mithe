@@ -16,11 +16,14 @@ button,summary {cursor:pointer} button:hover {border-color:var(--mint)} button:d
 #connect {width:100%; background:var(--mint); color:#092826; font-weight:700}
 #state,#result {color:var(--mint)} #error {text-align:center; color:#ffac97; margin:16px auto}
 .grid {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; margin:20px 0}
-#groups {grid-template-columns:repeat(3,minmax(0,1fr))}
+#groups,#negotiated {grid-template-columns:repeat(3,minmax(0,1fr))}
+#negotiated dt {overflow-wrap:anywhere}
+#security {margin-bottom:20px} #negotiated {margin-bottom:0}
+#policy {color:var(--mint)} #policy.warn {color:#ffbc80}
 b {display:block; font-size:clamp(18px,2.2vw,28px); overflow-wrap:anywhere}
 dl {display:grid; grid-template-columns:1fr auto; gap:8px; margin-bottom:0} dd {margin:0; text-align:right}
 details {margin-bottom:32px; overflow:auto} #raw {font-family:monospace}
 svg {width:100%; height:124px; margin:12px 0; background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 25%)}
 polyline {fill:none; stroke-width:2; vector-effect:non-scaling-stroke} #up {stroke:var(--mint)} #down {stroke:var(--sky)}
 #rates span:first-child {color:var(--mint)} #rates span:last-child {color:var(--sky); margin-left:18px}
-@media(max-width:760px) {.grid {grid-template-columns:repeat(2,minmax(0,1fr))} #groups {grid-template-columns:1fr} section {padding:14px} button {padding:8px 12px}}
+@media(max-width:760px) {.grid {grid-template-columns:repeat(2,minmax(0,1fr))} #groups,#negotiated {grid-template-columns:1fr} section {padding:14px} button {padding:8px 12px}}

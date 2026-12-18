@@ -21,6 +21,14 @@
 #define MAX_ALPN_OVERRIDES 16
 #define TLS_CACHE_SIZE 8
 
+/* IANA cipher suite IDs, shared by handshake accounting and stats output. */
+#define TLS_SUITE_COUNTERS(X) \
+    X(0x1301, suite_1301) X(0x1302, suite_1302) X(0x1303, suite_1303) \
+    X(0x1304, suite_1304) X(0x1305, suite_1305) \
+    X(0xc02b, suite_c02b) X(0xc02c, suite_c02c) X(0xc02f, suite_c02f) X(0xc030, suite_c030) \
+    X(0x009e, suite_009e) X(0x009f, suite_009f) \
+    X(0xcca8, suite_cca8) X(0xcca9, suite_cca9) X(0xccaa, suite_ccaa)
+
 /* Simple connection pool */
 #define MAX_POOL_SIZE 3
 #define MIXING_WINDOW_US 50000  /* 50ms mixing window */
@@ -231,6 +239,14 @@ typedef struct {
     int peak_connections;
     uint64_t tls_ok, tls_failed, verify_failed, fallbacks;
     uint64_t tls_offered, tls_resumed;
+    uint64_t tls12, tls13, tls_version_other;
+#define SUITE_FIELD(id, name) uint64_t name;
+    TLS_SUITE_COUNTERS(SUITE_FIELD)
+#undef SUITE_FIELD
+    uint64_t suite_other;
+    uint64_t tls_aes128_gcm, tls_aes256_gcm, tls_chacha20, tls_cipher_other;
+    uint64_t group_x25519, group_p256, group_p384, group_x25519_mlkem768, group_other, group_unknown;
+    uint64_t verify_expired, verify_future, verify_name, verify_other, peer_expiring;
     uint64_t tfo_attempts, tfo_fallbacks, tfo_syn_data;
     bool tfo_listener;
     uint64_t dns_queries, dns_hits, dns_failed, dns_timeouts, dns_full;
@@ -281,6 +297,9 @@ int config_load(const char *filename, config_t *config);
 void config_release(config_t *cfg);
 int config_reload(server_context_t *ctx);
 SSL_CTX *tls_context_new(config_t *cfg);
+void tls_record_handshake(server_context_t *ctx, SSL *ssl);
+void tls_record_verify_error(server_context_t *ctx, long verify);
+uint64_t tls_cert_remaining(SSL_CTX *ctx);
 bool tls_offer_session(config_t *cfg, SSL *ssl);
 void tls_retire_cache(config_t *cfg);
 
@@ -309,7 +328,7 @@ int trojan_parse_header(const uint8_t *data, size_t len, const config_t *cfg, ch
 int trojan_build_header(uint8_t *buf, const char *hash, const char *addr, uint16_t port, uint8_t cmd);
 
 /* Epoll loop functions */
-#define STATS_CAPACITY 2048
+#define STATS_CAPACITY 4096
 int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool json);
 int control_init(server_context_t *ctx);
 void control_cleanup(server_context_t *ctx);

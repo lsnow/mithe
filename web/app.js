@@ -35,6 +35,47 @@ function plot(s, pid) {
     el('rates').append(node('span', (i ? '↓ ' : '↑ ') + (samples.length ? bytes(samples.at(-1)[i])+'/s' : '—')));
   });
 }
+function cards(id, sections, s) {
+  el(id).replaceChildren();
+  for (const [name,fields] of sections) {
+    const card = node('section',''), list = node('dl','');
+    for (const [key,label] of Object.entries(fields)) list.append(node('dt',label), node('dd',s[key] ?? '—'));
+    card.append(node('h2',name),list);
+    el(id).append(card);
+  }
+}
+function security(mode, s) {
+  el('security').hidden = s.tls12 === undefined;
+  if (el('security').hidden) return;
+  const client = mode === 'client';
+  const remaining = Number(s.server_cert_remaining_s);
+  const verified = s.verify_chain_enabled && s.verify_name_enabled;
+  const policy = el('policy');
+  policy.classList.toggle('warn', client ? !verified : remaining <= 14*86400);
+  if (client) {
+    policy.textContent = `当前配置：证书链验证${s.verify_chain_enabled ? '开启' : '关闭'} · 主机名验证${s.verify_name_enabled ? '开启' : '关闭'} · 证书剩余不足或等于 14 天的完整握手 ${s.peer_expiring} 次`;
+  } else {
+    policy.textContent = remaining ? `当前服务端证书剩余 ${Math.floor(remaining/86400)} 天 ${Math.floor(remaining/3600)%24} 小时` : '当前服务端证书已过期或有效期不可用';
+  }
+  const sections = [
+    ['协议版本', {tls12:'TLS 1.2', tls13:'TLS 1.3', tls_version_other:'其他'}],
+    ['加密算法', {tls_aes128_gcm:'AES-128-GCM', tls_aes256_gcm:'AES-256-GCM', tls_chacha20:'ChaCha20-Poly1305', tls_cipher_other:'其他'}],
+    ['密钥交换组', {group_x25519:'X25519', group_p256:'P-256', group_p384:'P-384', group_x25519_mlkem768:'X25519MLKEM768', group_other:'其他', group_unknown:'未报告或未交换'}]
+  ];
+  const suites = {
+    suite_1301:'TLS_AES_128_GCM_SHA256', suite_1302:'TLS_AES_256_GCM_SHA384',
+    suite_1303:'TLS_CHACHA20_POLY1305_SHA256', suite_1304:'TLS_AES_128_CCM_SHA256',
+    suite_1305:'TLS_AES_128_CCM_8_SHA256', suite_c02b:'ECDHE-ECDSA-AES128-GCM-SHA256',
+    suite_c02c:'ECDHE-ECDSA-AES256-GCM-SHA384', suite_c02f:'ECDHE-RSA-AES128-GCM-SHA256',
+    suite_c030:'ECDHE-RSA-AES256-GCM-SHA384', suite_009e:'DHE-RSA-AES128-GCM-SHA256',
+    suite_009f:'DHE-RSA-AES256-GCM-SHA384', suite_cca8:'ECDHE-RSA-CHACHA20-POLY1305',
+    suite_cca9:'ECDHE-ECDSA-CHACHA20-POLY1305', suite_ccaa:'DHE-RSA-CHACHA20-POLY1305', suite_other:'其他'
+  };
+  const used = Object.entries(suites).filter(([key]) => s[key] > 0);
+  if (used.length) sections.push(['已协商密码套件', Object.fromEntries(used)]);
+  if (client) sections.push(['证书验证失败', {verify_expired:'已过期', verify_future:'尚未生效', verify_name:'名称或 IP 不匹配', verify_other:'其他'}]);
+  cards('negotiated',sections,s);
+}
 function render(status, s, writable) {
   const seconds = Number(s.uptime_s);
   el('title').textContent = (status.mode === 'client' ? '客户端' : '服务端') + ' · ' + status.version;
@@ -47,13 +88,8 @@ function render(status, s, writable) {
     card.append(node('small',name), node('b',value));
     el('summary').append(card);
   }
-  el('groups').replaceChildren();
-  for (const [name,fields] of groups) {
-    const card = node('section',''), list = node('dl','');
-    for (const [key,label] of Object.entries(fields)) list.append(node('dt',label), node('dd',s[key] ?? '—'));
-    card.append(node('h2',name),list);
-    el('groups').append(card);
-  }
+  cards('groups',groups,s);
+  security(status.mode,s);
   el('raw').replaceChildren();
   for (const [key,n] of Object.entries(s)) el('raw').append(node('dt',key),node('dd',n));
   plot(s,status.pid);
@@ -83,7 +119,7 @@ function disconnect() {
   el('state').textContent = '未连接';
   el('result').textContent = el('error').textContent = '';
   el('dashboard').hidden = true;
-  for (const id of ['summary','groups','raw','title','meta','rates']) el(id).replaceChildren();
+  for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates']) el(id).replaceChildren();
   for (const id of ['up','down']) el(id).removeAttribute('points');
   el('login').hidden = false;
   setBusy(false);

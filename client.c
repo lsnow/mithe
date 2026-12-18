@@ -172,7 +172,7 @@ int client_handshake_step(connection_t *conn, server_context_t *ctx)
             ctx->tls_failed++;
             long verify = SSL_get_verify_result(conn->ssl);
             if (verify != X509_V_OK) {
-                ctx->verify_failed++;
+                tls_record_verify_error(ctx, verify);
                 LOG_ERROR("TLS certificate verification failed: %s", X509_verify_cert_error_string(verify));
             } else {
                 LOG_ERROR("TLS handshake failed (SSL error %d): %s", err,
@@ -190,10 +190,7 @@ static void handshake_complete(connection_t *conn, server_context_t *ctx)
     if (conn->config->tcp.fast_open) {
         record_syn_data(ctx, conn->fd);
     }
-    ctx->tls_ok++;
-    if (SSL_session_reused(conn->ssl)) {
-        ctx->tls_resumed++;
-    }
+    tls_record_handshake(ctx, conn->ssl);
     if (conn->preconnect_slot) {
         preconnect_ready(ctx, conn);
         return;

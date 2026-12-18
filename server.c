@@ -129,10 +129,7 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         if (ctx->tfo_listener) {
             record_syn_data(ctx, conn->fd);
         }
-        ctx->tls_ok++;
-        if (SSL_session_reused(conn->ssl)) {
-            ctx->tls_resumed++;
-        }
+        tls_record_handshake(ctx, conn->ssl);
         conn->state = CONN_STATE_TROJAN_HEADER;
     }
     if (conn->state == CONN_STATE_TROJAN_HEADER) {

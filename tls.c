@@ -5,6 +5,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define EXPIRY_WARNING_S (14 * 86400)
+
+static uint64_t cert_remaining(const X509 *cert)
+{
+    int days, seconds;
+    if (!cert || !ASN1_TIME_diff(&days, &seconds, NULL, X509_get0_notAfter(cert)) ||
+        days < 0 || seconds < 0) {
+        return 0;
+    }
+    return (uint64_t)days * 86400 + seconds;
+}
+
+uint64_t tls_cert_remaining(SSL_CTX *ctx)
+{
+    return cert_remaining(SSL_CTX_get0_certificate(ctx));
+}
+
 /* Never prompt on stdin when a daemon or a configuration check loads a key. */
 static int pem_password(char *out, int size, int writing, void *arg)
 {
@@ -50,6 +67,19 @@ static int server_credentials(SSL_CTX *ctx, const config_t *cfg)
     SSL_CTX_set_default_passwd_cb_userdata(ctx, NULL);
     SSL_CTX_set_default_passwd_cb(ctx, NULL);
     EVP_PKEY_free(key);
+    if (ok) {
+        X509 *leaf = SSL_CTX_get0_certificate(ctx);
+        int days, seconds;
+        uint64_t left = cert_remaining(leaf);
+        if (!left || !ASN1_TIME_diff(&days, &seconds, X509_get0_notBefore(leaf), NULL) ||
+            days < 0 || seconds < 0) {
+            fprintf(stderr, "ssl.cert: expired, not yet valid or invalid leaf certificate dates\n");
+            return 0;
+        }
+        if (left <= EXPIRY_WARNING_S) {
+            LOG_WARN("Server leaf certificate expires within 14 days");
+        }
+    }
     return ok;
 }
 
@@ -152,6 +182,78 @@ bool tls_offer_session(config_t *cfg, SSL *ssl)
     return false;
 }
 
+/* Expand OpenSSL expressions first, then retain authenticated ephemeral AEAD
+ * suites in the configured order. Never let an expression lower security level. */
+static bool configure_tls12(SSL_CTX *ctx, const char *expression)
+{
+    int level = SSL_CTX_get_security_level(ctx);
+    const char *list = *expression ? expression : "ECDHE+AESGCM:ECDHE+CHACHA20";
+    if (!SSL_CTX_set_cipher_list(ctx, list) || SSL_CTX_get_security_level(ctx) < level) {
+        return false;
+    }
+    STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(ctx);
+    char selected[1024];
+    size_t used = 0;
+    bool filtered = false;
+    for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+        const SSL_CIPHER *suite = sk_SSL_CIPHER_value(ciphers, i);
+        if (!strcmp(SSL_CIPHER_get_version(suite), "TLSv1.3")) {
+            continue;
+        }
+        int auth = SSL_CIPHER_get_auth_nid(suite);
+        int kx = SSL_CIPHER_get_kx_nid(suite);
+        int cipher = SSL_CIPHER_get_cipher_nid(suite);
+        if ((auth != NID_auth_rsa && auth != NID_auth_ecdsa) ||
+            (kx != NID_kx_ecdhe && kx != NID_kx_dhe) ||
+            (cipher != NID_aes_128_gcm && cipher != NID_aes_256_gcm && cipher != NID_chacha20_poly1305)) {
+            filtered = true;
+            continue;
+        }
+        int n = snprintf(selected + used, sizeof(selected) - used, "%s%s",
+                         used ? ":" : "", SSL_CIPHER_get_name(suite));
+        if (n < 0 || (size_t)n >= sizeof(selected) - used) {
+            return false;
+        }
+        used += n;
+    }
+    if (!used) {
+        fprintf(stderr, "ssl.cipher: no permitted ephemeral AES-GCM or ChaCha20-Poly1305 suite\n");
+        return false;
+    }
+    if (filtered) {
+        LOG_WARN("Ignoring TLS 1.2 suites outside the authenticated ephemeral AEAD policy");
+    }
+    return SSL_CTX_set_cipher_list(ctx, selected) == 1;
+}
+
+#ifdef TLS1_3_VERSION
+/* OpenSSL otherwise silently ignores unknown names in a mixed list. */
+static bool configure_tls13(SSL_CTX *ctx, const char *list)
+{
+    if (!SSL_CTX_set_ciphersuites(ctx, list)) {
+        return false;
+    }
+    STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(ctx);
+    for (;;) {
+        size_t len = strcspn(list, ":");
+        bool found = false;
+        for (int i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+            const SSL_CIPHER *suite = sk_SSL_CIPHER_value(ciphers, i);
+            const char *name = SSL_CIPHER_get_name(suite);
+            if (!strcmp(SSL_CIPHER_get_version(suite), "TLSv1.3") &&
+                SSL_CIPHER_is_aead(suite) && strlen(name) == len && !memcmp(name, list, len)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found || !list[len]) {
+            return found;
+        }
+        list += len + 1;
+    }
+}
+#endif
+
 SSL_CTX *tls_context_new(config_t *cfg)
 {
     bool server = cfg->run_type == RUN_SERVER;
@@ -167,12 +269,12 @@ SSL_CTX *tls_context_new(config_t *cfg)
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
 #endif
     field = "ssl.cipher";
-    if (cfg->ssl.cipher[0] && !SSL_CTX_set_cipher_list(ctx, cfg->ssl.cipher)) {
+    if (!configure_tls12(ctx, cfg->ssl.cipher)) {
         goto fail;
     }
     field = "ssl.cipher_tls13";
 #ifdef TLS1_3_VERSION
-    if (cfg->ssl.cipher_tls13[0] && !SSL_CTX_set_ciphersuites(ctx, cfg->ssl.cipher_tls13)) {
+    if (cfg->ssl.cipher_tls13[0] && !configure_tls13(ctx, cfg->ssl.cipher_tls13)) {
         goto fail;
     }
 #else
@@ -242,6 +344,9 @@ SSL_CTX *tls_context_new(config_t *cfg)
     if (cfg->ssl.accept_moving_write_buffer) {
         SSL_CTX_set_mode(ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     }
+    if (!server && (!cfg->ssl.verify || !cfg->ssl.verify_hostname)) {
+        LOG_WARN("TLS peer identity verification is incomplete; enable ssl.verify and ssl.verify_hostname");
+    }
     return ctx;
 
 fail:
@@ -251,4 +356,84 @@ fail:
     SSL_CTX_free(ctx);
     ERR_clear_error(); /* Failed reloads must not contaminate live SSL I/O. */
     return NULL;
+}
+
+void tls_record_verify_error(server_context_t *ctx, long verify)
+{
+    ctx->verify_failed++;
+    switch (verify) {
+        case X509_V_ERR_CERT_HAS_EXPIRED: ctx->verify_expired++; break;
+        case X509_V_ERR_CERT_NOT_YET_VALID: ctx->verify_future++; break;
+        case X509_V_ERR_HOSTNAME_MISMATCH:
+        case X509_V_ERR_IP_ADDRESS_MISMATCH: ctx->verify_name++; break;
+        default: ctx->verify_other++; break;
+    }
+}
+
+static void record_group(server_context_t *ctx, SSL *ssl, bool reused)
+{
+#ifdef SSL_get_negotiated_group
+    /* TLS 1.2 abbreviates the handshake: a cached group is not a fresh exchange. */
+    int group = reused && SSL_version(ssl) == TLS1_2_VERSION ? 0 : SSL_get_negotiated_group(ssl);
+    switch (group) {
+        case 0: ctx->group_unknown++; break;
+        case NID_X25519: ctx->group_x25519++; break;
+        case NID_X9_62_prime256v1: ctx->group_p256++; break;
+        case NID_secp384r1: ctx->group_p384++; break;
+        default: {
+            const char *name = SSL_group_to_name(ssl, group);
+            if (name && !strcmp(name, "X25519MLKEM768")) {
+                ctx->group_x25519_mlkem768++;
+            } else {
+                ctx->group_other++;
+            }
+        }
+    }
+#else
+    (void)ssl;
+    (void)reused;
+    ctx->group_unknown++;
+#endif
+}
+
+void tls_record_handshake(server_context_t *ctx, SSL *ssl)
+{
+    bool reused = SSL_session_reused(ssl);
+    ctx->tls_ok++;
+    ctx->tls_resumed += reused;
+    switch (SSL_version(ssl)) {
+        case TLS1_2_VERSION: ctx->tls12++; break;
+#ifdef TLS1_3_VERSION
+        case TLS1_3_VERSION: ctx->tls13++; break;
+#endif
+        default: ctx->tls_version_other++; break;
+    }
+    const SSL_CIPHER *suite = SSL_get_current_cipher(ssl);
+    /* SSL_CIPHER_get_protocol_id is unavailable on OpenSSL 1.1.0. */
+    switch (SSL_CIPHER_get_id(suite) & 0xffff) {
+#define RECORD_SUITE(id, name) case id: ctx->name++; break;
+        TLS_SUITE_COUNTERS(RECORD_SUITE)
+#undef RECORD_SUITE
+        default: ctx->suite_other++; break;
+    }
+    switch (SSL_CIPHER_get_cipher_nid(suite)) {
+        case NID_aes_128_gcm: ctx->tls_aes128_gcm++; break;
+        case NID_aes_256_gcm: ctx->tls_aes256_gcm++; break;
+        case NID_chacha20_poly1305: ctx->tls_chacha20++; break;
+        default: ctx->tls_cipher_other++; break;
+    }
+    record_group(ctx, ssl, reused);
+    if (!reused && !SSL_is_server(ssl) && (SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER)) {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+        X509 *peer = SSL_get0_peer_certificate(ssl);
+#else
+        X509 *peer = SSL_get_peer_certificate(ssl);
+#endif
+        if (peer && cert_remaining(peer) <= EXPIRY_WARNING_S) {
+            ctx->peer_expiring++;
+        }
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+        X509_free(peer);
+#endif
+    }
 }

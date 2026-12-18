@@ -177,6 +177,14 @@ The following additional counters help distinguish failure stages:
 | `uptime_s`, `peak`, `limit`, `udp_limit` | Monotonic uptime, peak inbound connections and current admission limits. |
 | `tls_ok`, `tls_failed`, `verify_failed` | Completed TLS handshakes, TLS setup/handshake errors and the certificate verification subset. |
 | `tls_offered`, `tls_resumed`, `tls_full` | Client attempts with a cached session (zero on servers), successful resumptions and successful full handshakes. |
+| `tls12`, `tls13`, `tls_version_other` | Negotiated protocol versions, not ClientHello offers. |
+| `suite_XXXX`, `suite_other` | Negotiated cipher suite by four-digit lowercase IANA ID, e.g. `suite_1301` (TLS_AES_128_GCM_SHA256) or `suite_c02f` (ECDHE-RSA-AES128-GCM-SHA256). |
+| `tls_aes128_gcm`, `tls_aes256_gcm`, `tls_chacha20`, `tls_cipher_other` | Negotiated bulk encryption algorithms across versions. |
+| `group_x25519`, `group_p256`, `group_p384`, `group_x25519_mlkem768`, `group_other`, `group_unknown` | Key exchange groups. Unknown includes TLS 1.2 resumption without a new exchange and OpenSSL versions before 3.0. |
+| `verify_expired`, `verify_future`, `verify_name`, `verify_other` | Subsets of `verify_failed`: certificate expired, not yet valid, name/IP mismatch, other verification error. |
+| `peer_expiring` | Client full handshakes with chain verification and a peer leaf expiring within 14 days. Counts handshakes, not unique certificates or current state. |
+| `server_cert_remaining_s` | Seconds left on the active server leaf certificate; zero on clients or after expiry. |
+| `verify_chain_enabled`, `verify_name_enabled` | Current effective client verification settings (0/1), both zero on servers. |
 | `fallbacks` | Server requests sent to fallback, including ordinary non-Trojan traffic; not necessarily authentication failures. |
 | `dns_queries`, `dns_hits`, `dns_failed`, `dns_timeouts`, `dns_full` | Queued DNS lookups, cache hits, negative results, expired lookups and queue refusals. Numeric addresses bypass DNS. |
 | `connect_failed`, `connect_retries` | TCP dials that exhausted all candidates and extra candidate attempts. |
@@ -220,7 +228,10 @@ arguments, **3** request rejected by the daemon. Local diagnostics go to stderr.
 
 `trojan-web` is a separate, read-only by default, loopback dashboard for one
 client or server. It displays connection counts, TCP byte totals and rates,
-TLS handshakes, preconnections, Fast Open and the full statistics list. It
+TLS handshakes, preconnections, Fast Open and the full statistics list. The
+TLS panel distinguishes current configuration and server certificate lifetime
+from cumulative negotiation and verification counts. Successful resumptions
+and preconnections count once at handshake completion, not on assignment. It
 polls every two seconds. No proxy configuration, passwords or private keys
 are read by the HTTP process. The core and CLI do not link libmicrohttpd.
 
@@ -524,9 +535,26 @@ and `ssl.key` (matching PEM key). Use `ssl.key_password` for an encrypted key;
 no interactive prompt is used.
 
 `ssl.min_version` defaults to `"1.2"`; set it to `"1.3"` for TLS 1.3 only.
-`ssl.cipher` controls TLS 1.2, and `ssl.cipher_tls13` controls TLS 1.3. Omit
-these fields to use OpenSSL's defaults. TLS 1.3 settings require OpenSSL 1.1.1
-or newer. Client certificate-chain and hostname verification default to on.
+`ssl.cipher` controls TLS 1.2. The default is ECDHE with AES-GCM or
+ChaCha20-Poly1305. OpenSSL cipher expressions are expanded and filtered in
+order: only ECDHE or DHE with RSA/ECDSA authentication and one of those AEAD
+algorithms is allowed. Mixed lists produce a warning when suites are removed.
+Static RSA key exchange and CBC are no longer accepted. An expression leaving
+no permitted suite or lowering the OpenSSL security level fails validation,
+even if the configured minimum is TLS 1.3. Check existing configurations with
+`trojan -t -c ...` before upgrading. The program never rewrites the file.
+
+`ssl.cipher_tls13` defaults to OpenSSL's TLS 1.3 settings. If explicitly set,
+use colon-separated supported AEAD suite names without empty elements or
+spaces. An unknown name anywhere fails validation. TLS 1.3 requires OpenSSL
+1.1.1 or newer. TLS early application data is not enabled.
+
+Client certificate-chain and hostname verification default to on. Disabling
+either produces a warning. At startup, `-t` and reload, the server checks the
+leaf certificate dates against the system clock and warns at 14 days remaining.
+Invalid dates, expiry or a future start date reject the new configuration;
+a failed reload leaves the previous generation active. This is not a chain
+trust check and the server will not automatically rotate or stop at expiry.
 
 | Top-level option | Default | Behavior |
 | --- | ---: | --- |

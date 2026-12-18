@@ -123,7 +123,7 @@ def check_bad_identity(work, cert, key):
         with socket.create_connection((HOST, client), timeout=4) as sock:
             request(sock, 80, b'never forward')
             assert sock.recv(1) == b''
-        wait_stats(cp, log, verify_failed=1, tls_ok=0, tfo_attempts=1, tfo_fallbacks=0)
+        wait_stats(cp, log, verify_failed=1, verify_name=1, tls_ok=0, tfo_attempts=1, tfo_fallbacks=0)
         wait_stats(sp, server_log, fallbacks=0, tcp_up=0)
     os.environ.pop('TEST_TFO', None)
 

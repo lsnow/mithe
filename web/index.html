@@ -30,6 +30,12 @@
       </svg><small>最近 30 次采样 · 每 2 秒刷新</small>
     </section>
     <div id="groups" class="grid"></div>
+    <section id="security" hidden>
+      <h2>TLS 安全状态</h2>
+      <p id="policy"></p>
+      <small>协商结果按成功握手累计，含恢复会话和预连接。重载不会清零。</small>
+      <div id="negotiated" class="grid"></div>
+    </section>
     <details><summary>全部统计指标</summary><dl id="raw"></dl></details>
   </div>
   <p id="error" role="alert"></p>

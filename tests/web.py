@@ -94,7 +94,9 @@ with tempfile.TemporaryDirectory() as directory:
         assert request('/api/status')['data']['pid'] == proc.pid
         stats = request('/api/stats')['data']
         assert stats['reloads'] == stats['reload_failed'] == 0
-        assert {'tfo_attempts', 'tls_ok', 'preconnect_ready', 'tcp_up'} <= stats.keys()
+        assert {'tfo_attempts', 'tls_ok', 'preconnect_ready', 'tcp_up', 'tls12', 'tls13',
+                'tls_aes128_gcm', 'group_p256', 'verify_expired', 'peer_expiring'} <= stats.keys()
+        assert stats['verify_chain_enabled'] == stats['verify_name_enabled'] == 1
         cfg = work / 'client.json'
         config = json.loads(cfg.read_text())
         cfg.write_text('{')

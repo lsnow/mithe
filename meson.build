@@ -66,6 +66,9 @@ endif
 if python.found() and find_program('openssl', required : false).found()
     test('Config, TLS and resource limits', python,
         args : ['-B', files('tests/security.py')[0], trojan_exe])
+    test('TLS policy, certificate dates and negotiation', python,
+        args : ['-B', files('tests/tls_policy.py')[0], trojan_exe] +
+            (openssl_dep.version().version_compare('>=3.0') ? ['--require-groups'] : []))
     test('Live reload and runtime stats', python,
         args : ['-B', files('tests/reload.py')[0], trojan_exe])
     test('Local management socket', python,

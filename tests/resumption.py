@@ -51,7 +51,9 @@ def check_tls12(work, cert, key, tickets):
                             assert stream.recv(1) == b''
                             stream.unwrap().close()
                             assert sock.recv(1) == b''
-            assert counters(cp, log)['tls_resumed'] == 2
+            stats = counters(cp, log)
+            assert stats['tls_resumed'] == 2 and stats['tls12'] == 3, stats
+            assert stats['group_unknown'] >= 2 and stats['peer_expiring'] == 1, stats
 
 
 def check_server_tls12(work, cert, key, tickets):
@@ -67,7 +69,9 @@ def check_server_tls12(work, cert, key, tickets):
                 session = stream.session
                 assert session.has_ticket == tickets
                 stream.unwrap().close()
-        assert counters(proc, log)['tls_resumed'] == 1
+        stats = counters(proc, log)
+        assert stats['tls_resumed'] == 1 and stats['tls12'] == 2, stats
+        assert 0 < stats['server_cert_remaining_s'] <= 86400, stats
 
 
 def check_tls13(work, cert, key, target, client_opts, server_opts, expected):
@@ -93,6 +97,11 @@ def check_tls13(work, cert, key, target, client_opts, server_opts, expected):
             stats = counters(proc, log)
             assert stats['tls_ok'] == 2 and stats['tls_resumed'] == expected, stats
             assert stats['tls_full'] == 2 - expected, stats
+            assert stats['tls13'] == 2 and stats['tls12'] == 0, stats
+            for prefix in ['group_', 'suite_']:
+                assert sum(v for k, v in stats.items() if k.startswith(prefix)) == 2, stats
+            assert sum(stats[k] for k in ('tls_aes128_gcm', 'tls_aes256_gcm', 'tls_chacha20', 'tls_cipher_other')) == 2, stats
+            assert stats['peer_expiring'] == (2 - expected if proc is cp else 0), stats
         assert counters(cp, clog)['tls_offered'] == expected
         if not expected:
             return
