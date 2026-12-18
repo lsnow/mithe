@@ -51,6 +51,8 @@ if python.found() and find_program('openssl', required : false).found()
         args : ['-B', files('tests/security.py')[0], trojan_exe])
     test('Live reload and runtime stats', python,
         args : ['-B', files('tests/reload.py')[0], trojan_exe])
+    test('Local management socket', python,
+        args : ['-B', files('tests/control.py')[0], trojan_exe])
     test('TLS session resumption', python,
         args : ['-B', files('tests/resumption.py')[0], trojan_exe])
     test('Single-use TLS preconnections', python,

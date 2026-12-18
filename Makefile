@@ -46,6 +46,7 @@ test: $(TARGET) $(OBJDIR)/test-dns
 	./$(TARGET) -t -c client.json.example
 	python3 -B tests/security.py ./$(TARGET)
 	python3 -B tests/reload.py ./$(TARGET)
+	python3 -B tests/control.py ./$(TARGET)
 	python3 -B tests/resumption.py ./$(TARGET)
 	python3 -B tests/preconnect.py ./$(TARGET)
 	python3 tests/loopback.py ./$(TARGET)

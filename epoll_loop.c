@@ -51,33 +51,49 @@ void connection_start_timer(server_context_t *ctx, connection_t *conn)
     }
 }
 
-static void print_stats(const server_context_t *ctx, int64_t uptime_ms)
+/* One allowlist for the existing stderr format and the local management API. */
+int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool json)
 {
-    fprintf(stderr, "stats active=%d udp=%d accepted=%" PRIu64 " rejected=%" PRIu64
-            " timeouts=%" PRIu64 " sweeps=%" PRIu64 " tcp_up=%" PRIu64 " tcp_down=%" PRIu64
-            " udp_in=%" PRIu64 " udp_out=%" PRIu64
-            " uptime_s=%" PRId64 " peak=%d limit=%d udp_limit=%d"
-            " tls_ok=%" PRIu64 " tls_failed=%" PRIu64 " verify_failed=%" PRIu64
-            " tls_offered=%" PRIu64 " tls_resumed=%" PRIu64 " tls_full=%" PRIu64
-            " fallbacks=%" PRIu64 " dns_queries=%" PRIu64 " dns_hits=%" PRIu64
-            " dns_failed=%" PRIu64 " dns_timeouts=%" PRIu64 " dns_full=%" PRIu64
-            " connect_failed=%" PRIu64 " connect_retries=%" PRIu64
-            " fd_pauses=%" PRIu64 " udp_rejected=%" PRIu64
-            " reloads=%" PRIu64 " reload_failed=%" PRIu64
-            " preconnect_ready=%u preconnect_pending=%u preconnect_hits=%" PRIu64
-            " preconnect_misses=%" PRIu64 " preconnect_expired=%" PRIu64
-            " preconnect_failed=%" PRIu64 "\n",
-            ctx->active_connections, ctx->udp_sessions, ctx->accepted, ctx->rejected,
-            ctx->timeouts, ctx->sweeps, ctx->upstream_bytes, ctx->downstream_bytes,
-            ctx->udp_frames_in, ctx->udp_frames_out, uptime_ms / 1000,
-            ctx->peak_connections, ctx->config->max_connections, ctx->config->max_udp_sessions,
-            ctx->tls_ok, ctx->tls_failed, ctx->verify_failed,
-            ctx->tls_offered, ctx->tls_resumed, ctx->tls_ok - ctx->tls_resumed, ctx->fallbacks,
-            ctx->dns_queries, ctx->dns_hits, ctx->dns_failed, ctx->dns_timeouts, ctx->dns_full,
-            ctx->connect_failed, ctx->connect_retries, ctx->fd_pauses, ctx->udp_rejected,
-            ctx->reloads, ctx->reload_failed, ctx->preconnect.ready,
-            ctx->preconnect.count - ctx->preconnect.ready, ctx->preconnect.hits,
-            ctx->preconnect.misses, ctx->preconnect.expired, ctx->preconnect.failed);
+#define COUNTER(name) { #name, ctx->name }
+    const struct { const char *key; uint64_t value; } fields[] = {
+        { "active", ctx->active_connections }, { "udp", ctx->udp_sessions },
+        COUNTER(accepted), COUNTER(rejected), COUNTER(timeouts), COUNTER(sweeps),
+        { "tcp_up", ctx->upstream_bytes }, { "tcp_down", ctx->downstream_bytes },
+        { "udp_in", ctx->udp_frames_in }, { "udp_out", ctx->udp_frames_out },
+        { "uptime_s", (monotonic_ms() - ctx->started_ms) / 1000 },
+        { "peak", ctx->peak_connections }, { "limit", ctx->config->max_connections },
+        { "udp_limit", ctx->config->max_udp_sessions },
+        COUNTER(tls_ok), COUNTER(tls_failed), COUNTER(verify_failed),
+        COUNTER(tls_offered), COUNTER(tls_resumed), { "tls_full", ctx->tls_ok - ctx->tls_resumed },
+        COUNTER(fallbacks), COUNTER(dns_queries), COUNTER(dns_hits), COUNTER(dns_failed),
+        COUNTER(dns_timeouts), COUNTER(dns_full), COUNTER(connect_failed), COUNTER(connect_retries),
+        COUNTER(fd_pauses), COUNTER(udp_rejected), COUNTER(reloads), COUNTER(reload_failed),
+        { "preconnect_ready", ctx->preconnect.ready },
+        { "preconnect_pending", ctx->preconnect.count - ctx->preconnect.ready },
+        { "preconnect_hits", ctx->preconnect.hits }, { "preconnect_misses", ctx->preconnect.misses },
+        { "preconnect_expired", ctx->preconnect.expired }, { "preconnect_failed", ctx->preconnect.failed }
+    };
+#undef COUNTER
+    const char *prefix = json ? "{\"v\":1,\"ok\":true,\"data\":{" : "stats";
+    size_t used = strlen(prefix);
+    if (used >= capacity) {
+        return -1;
+    }
+    memcpy(out, prefix, used);
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        int n = snprintf(out + used, capacity - used,
+                         json ? "%s\"%s\":%" PRIu64 : "%s%s=%" PRIu64,
+                         json ? (i ? "," : "") : " ", fields[i].key, fields[i].value);
+        if (n < 0 || (size_t)n >= capacity - used) {
+            return -1;
+        }
+        used += n;
+    }
+    if (capacity - used < 3) {
+        return -1;
+    }
+    strcpy(out + used, json ? "}}" : "\n");
+    return 0;
 }
 
 int epoll_loop_init(server_context_t *ctx)
@@ -89,7 +105,8 @@ int epoll_loop_init(server_context_t *ctx)
     ctx->listen_fd = -1;
     ctx->connections = NULL;
     ctx->retired = NULL;
-    if (resolver_init(ctx) < 0) {
+    if (control_init(ctx) < 0 || resolver_init(ctx) < 0) {
+        control_cleanup(ctx);
         close(ctx->epoll_fd);
         return -1;
     }
@@ -229,18 +246,20 @@ static void expire_connections(server_context_t *ctx, int64_t now)
 int epoll_loop_run(server_context_t *ctx)
 {
     struct epoll_event events[MAX_EVENTS];
-    int64_t started = monotonic_ms();
+    int64_t started = ctx->started_ms = monotonic_ms();
     int64_t sweep = started + SWEEP_MS;
     int64_t next_stats = started + (int64_t)ctx->config->stats_interval * 1000;
     int64_t deadline = 0;
     while (ctx->running >= 0 && !ctx->listener_failed) {
         if (ctx->running && ctx->reload_requested) {
             ctx->reload_requested = 0;
-            if (config_reload(ctx) == 0) {
+            int result = config_reload(ctx);
+            if (result == 0) {
                 preconnect_reset(ctx);
                 release_retired(ctx);
                 next_stats = monotonic_ms() + (int64_t)ctx->config->stats_interval * 1000;
             }
+            control_reload_done(ctx, result);
         }
         int64_t before = monotonic_ms();
         if (ctx->running == 1 && ctx->config->preconnect_size) {
@@ -249,12 +268,16 @@ int epoll_loop_run(server_context_t *ctx)
         bool periodic = ctx->config->stats_interval && before >= next_stats;
         if (ctx->stats_requested || periodic) {
             ctx->stats_requested = 0;
-            print_stats(ctx, before - started);
+            char report[STATS_CAPACITY];
+            if (format_stats(ctx, report, sizeof(report), false) == 0) {
+                fputs(report, stderr);
+            }
             if (periodic) {
                 next_stats = before + (int64_t)ctx->config->stats_interval * 1000;
             }
         }
         if (!ctx->running && ctx->listener) {
+            control_cleanup(ctx);
             deadline = monotonic_ms() + (int64_t)ctx->config->shutdown_timeout * 1000;
             preconnect_reset(ctx);
             connection_close(ctx->listener, ctx);
@@ -276,7 +299,12 @@ int epoll_loop_run(server_context_t *ctx)
             LOG_ERROR("epoll_wait: %s", strerror(errno));
             return -1;
         }
+        bool control_ready = false;
         for (int i = 0; i < nfds; i++) {
+            if (ctx->control && events[i].data.ptr == ctx->control) {
+                control_ready = true;
+                continue;
+            }
             connection_t *conn = events[i].data.ptr;
             if (!conn) {
                 resolver_dispatch(ctx);
@@ -318,8 +346,14 @@ int epoll_loop_run(server_context_t *ctx)
                 server_handle_connection(conn, ctx, events[i].events);
             }
         }
+        if (control_ready && ctx->running == 1) {
+            control_dispatch(ctx);
+        }
         int64_t now = monotonic_ms();
         if (now >= sweep) {
+            if (ctx->control) {
+                control_tick(ctx, now);
+            }
             if (ctx->next_expiry_ms && now >= ctx->next_expiry_ms) {
                 expire_connections(ctx, now);
             }
@@ -332,6 +366,7 @@ int epoll_loop_run(server_context_t *ctx)
 
 void epoll_loop_cleanup(server_context_t *ctx)
 {
+    control_cleanup(ctx);
     while (ctx->connections) {
         connection_close(ctx->connections, ctx);
     }

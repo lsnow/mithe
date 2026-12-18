@@ -228,6 +228,7 @@ static int parse_config(sjson_node *root, config_t *cfg)
             if (read_tcp(node, cfg)) return -1;
             continue;
         }
+        STRING(*cfg, control_socket)
         STRING(*cfg, local_addr)
         STRING(*cfg, remote_addr)
         STRING(*cfg, target_addr)
@@ -251,6 +252,10 @@ static int parse_config(sjson_node *root, config_t *cfg)
         NUMBER(*cfg, max_udp_sessions, 0, INT_MAX)
         NUMBER(*cfg, pool_size, 1, MAX_POOL_SIZE)
         return invalid("unknown option");
+    }
+    if (cfg->control_socket[0] && (cfg->control_socket[0] != '/' ||
+        cfg->control_socket[strlen(cfg->control_socket) - 1] == '/')) {
+        return invalid("control_socket");
     }
     struct in6_addr ip;
     if (inet_pton(AF_INET, cfg->local_addr, &ip) != 1 && inet_pton(AF_INET6, cfg->local_addr, &ip) != 1) {

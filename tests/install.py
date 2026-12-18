@@ -33,7 +33,8 @@ def check(root, prefix, systemd):
         assert f'ExecStart="{prefix}/bin/trojan"' in unit.read_text()
         assert str(root) not in unit.read_text()
         settings = unit.read_text().splitlines()
-        for setting in ('ExecReload=/bin/kill -HUP $MAINPID', 'NoNewPrivileges=yes',
+        for setting in ('RuntimeDirectory=trojan-c-%i', 'RuntimeDirectoryMode=0700',
+                        'ExecReload=/bin/kill -HUP $MAINPID', 'NoNewPrivileges=yes',
                         'LimitCORE=0', 'MemoryDenyWriteExecute=yes', 'RestrictNamespaces=yes',
                         'ProtectKernelLogs=yes', 'ProtectClock=yes', 'ProtectHostname=yes',
                         'RestrictRealtime=yes', 'CoredumpFilter=0x0'):

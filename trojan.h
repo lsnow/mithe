@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <openssl/ssl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 
 #define MAX_BUFFER_SIZE 16384
 #define MAX_EVENTS 1024
@@ -60,6 +61,7 @@ typedef struct {
     int max_udp_sessions;
     int shutdown_timeout;
     int stats_interval;
+    char control_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
     int preconnect_size;
     int preconnect_timeout;
 
@@ -215,6 +217,8 @@ typedef struct {
     connection_t *connections;
     connection_t *retired;
     struct resolver *resolver;
+    struct control *control;
+    int64_t started_ms;
     connection_t *listener;
     int64_t accept_resume_ms;
     bool listener_failed;
@@ -303,6 +307,14 @@ int trojan_parse_header(const uint8_t *data, size_t len, const config_t *cfg, ch
 int trojan_build_header(uint8_t *buf, const char *hash, const char *addr, uint16_t port, uint8_t cmd);
 
 /* Epoll loop functions */
+#define STATS_CAPACITY 2048
+int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool json);
+int control_init(server_context_t *ctx);
+void control_cleanup(server_context_t *ctx);
+void control_dispatch(server_context_t *ctx);
+void control_tick(server_context_t *ctx, int64_t now);
+void control_reload_done(server_context_t *ctx, int result);
+
 int epoll_loop_init(server_context_t *ctx);
 int epoll_loop_run(server_context_t *ctx);
 void epoll_loop_cleanup(server_context_t *ctx);

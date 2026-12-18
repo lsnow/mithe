@@ -186,6 +186,51 @@ The following additional counters help distinguish failure stages:
 | `preconnect_hits`, `preconnect_misses` | Eligible requests assigned an idle socket or sent through the regular dial path. |
 | `preconnect_expired`, `preconnect_failed` | Unused sockets retired at the idle deadline and failures before assignment, including peer disconnects. |
 
+### Local management socket (Linux, optional)
+
+Set the top-level `control_socket` in a client or server configuration. The
+empty string or an omitted key disables it. For `trojan-c@client.service`:
+
+```json
+"control_socket": "/run/trojan-c-client/control.sock"
+```
+
+The systemd template creates `/run/trojan-c-<instance>` with mode `0700`.
+For a standalone process, create a private directory owned by the service UID
+first. Use an absolute filesystem path (at most 107 bytes on Linux), not an
+abstract socket. The parent must not be group- or world-writable. `-t` checks
+path syntax only. Startup fails if binding fails or an entry already exists.
+After an unclean exit, confirm that no instance is using a stale socket before
+removing it. Normal shutdown removes only the original socket inode.
+
+Protocol v1 uses Unix `SOCK_SEQPACKET`, **not** a TCP port or a stream. Open a
+new connection for each command and send exactly one lowercase ASCII packet
+(up to 32 bytes, no newline or NUL). Receive one JSON packet (allow 4096
+bytes), then close. Only the service UID or root may connect (`SO_PEERCRED`,
+mode `0600`). Instances sharing a UID are in the same trust domain. There are
+16 request slots with a two-second idle limit, separate from proxy limits.
+
+| Command | Successful response |
+|---|---|
+| `ping` | `{"v":1,"ok":true,"data":"pong"}` |
+| `status` | `data` contains `version`, `pid`, `mode`, `state`, `uptime_s`. |
+| `stats` | `data` contains the same numeric counters as SIGUSR1. |
+| `reload` | `{"v":1,"ok":true}` after the original configuration has been reloaded. No path argument is allowed. |
+
+Errors use `{"v":1,"ok":false,"error":"reload_failed"}`. Other codes are
+`busy`, `bad_request`, `unknown_command` and `internal`. A disconnected caller
+may miss the result; inspect `stats` or the journal before retrying a reload.
+The API does not return credentials, configuration contents or per-peer data.
+
+```python
+import json, socket
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as ctl:
+    ctl.settimeout(5)
+    ctl.connect('/run/trojan-c-client/control.sock')
+    ctl.sendall(b'stats')
+    print(json.loads(ctl.recv(4096)))
+```
+
 ### Reloading a running instance
 
 Replace the configuration atomically at the original `-c` path. Validate it
@@ -197,13 +242,13 @@ trojan -t -c /etc/trojan-c/server.json
 kill -HUP <pid>   # or: systemctl reload trojan-c@server.service
 ```
 
-Reload is asynchronous. Check stderr or the journal for `reload successful`
+Signal-based reload is asynchronous. Check stderr or the journal for `reload successful`
 or `reload failed`; systemctl only confirms signal dispatch. Repeated signals
 can coalesce. The event loop reads the file and builds a fresh TLS context
 between event batches, so keep configuration and credentials on fast local
 storage. Invalid JSON, unusable TLS material, or changes to `run_type`,
-`local_addr`, `local_port` or `tcp.reuse_port` leave the old generation active.
-Changing any of those four listener settings requires a restart.
+`local_addr`, `local_port`, `tcp.reuse_port` or `control_socket` leave the old
+generation active. Changing these listener settings requires a restart.
 
 New inbound connections get the new passwords, credentials, upstream and
 socket/timeout settings. Existing connections (including pending handshakes

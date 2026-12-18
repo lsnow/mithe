@@ -2,6 +2,7 @@ main.c
 client.c
 config.c
 connection.c
+control.c
 crypto.c
 epoll_loop.c
 log.c

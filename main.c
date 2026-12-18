@@ -55,7 +55,8 @@ int config_reload(server_context_t *ctx)
     config_t *old = ctx->config;
     config_t *next = load_generation(ctx->config_path);
     if (!next || next->run_type != old->run_type || next->local_port != old->local_port ||
-        strcmp(next->local_addr, old->local_addr) || next->tcp.reuse_port != old->tcp.reuse_port) {
+        strcmp(next->local_addr, old->local_addr) || next->tcp.reuse_port != old->tcp.reuse_port ||
+        strcmp(next->control_socket, old->control_socket)) {
         fprintf(stderr, "reload failed: %s; keeping previous configuration\n",
                 next ? "listener or mode change requires restart" : "invalid configuration or TLS credentials");
         config_release(next);
