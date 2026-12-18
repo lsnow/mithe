@@ -599,6 +599,42 @@ use colon-separated supported AEAD suite names without empty elements or
 spaces. An unknown name anywhere fails validation. TLS 1.3 requires OpenSSL
 1.1.1 or newer. TLS early application data is not enabled.
 
+For clients only, `ssl.profile` defaults to `"default"` (no changes). With
+OpenSSL 3.0+ and TLS 1.3 support, these optional profiles select a subset of
+the TLS negotiation preferences from the indicated uTLS references:
+
+| Profile | Short name | Reference | Session tickets by default |
+|---|---|---|---|
+| `firefox120` | `firefox` | `HelloFirefox_120` | On |
+| `chrome120` | `chrome` | `HelloChrome_120` | On |
+| `ios14` | `ios` | `HelloIOS_14` | Off |
+
+For example, merge into an existing client configuration:
+
+```json
+"ssl": {
+    "profile": "chrome",
+    "verify": true,
+    "verify_hostname": true
+}
+```
+
+These profiles require both verification flags. They prefer the reference's
+ECDHE AEAD and TLS 1.3 cipher order, use ECDSA/RSA signatures without SHA-1,
+request OCSP stapling where supported (not additional revocation validation),
+and default to ALPN `h2`, `http/1.1`. Explicit `alpn` (including `[]`),
+`session_ticket`, `min_version`, and nonempty `cipher`, `cipher_tls13`, `curves`
+take precedence. Omit these fields when trying the profile defaults instead of
+the explicit settings in `client.json.example`. The profile group lists use
+classical groups only, **not** OpenSSL's newer hybrid post-quantum groups.
+OpenSSL 3.5+ can send both initial X25519 and P-256 key shares for `firefox120`.
+Keep `default` if relying on system group preferences or Ed25519 certificates.
+
+This is not browser fingerprint replication or a uTLS backend. OpenSSL constructs
+and orders the extensions. No legacy CBC/static RSA, synthetic extensions,
+ECH, HTTP/2 or gRPC transport is added. ALPN alone does not implement HTTP/2.
+The profile requires no Go compiler or runtime and can be changed on reload.
+
 Client certificate-chain and hostname verification default to on. Disabling
 either produces a warning. At startup, `-t` and reload, the server checks the
 leaf certificate dates against the system clock and warns at 14 days remaining.

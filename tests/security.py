@@ -59,6 +59,7 @@ def config_checks(directory, cert, key):
                    dict(password=['a', '']), dict(password=['x'] * 65), dict(password=['a' * 256]),
                    dict(ssl=[]), dict(tcp={'no_delay': 1}), dict(ssl={'verify': 'false'}),
                    dict(ssl={'min_version': '1.1'}), dict(ssl={'cipher': 'invalid'}),
+                   dict(ssl={'profile': 120}), dict(ssl={'profile': 'unknown'}),
                    dict(ssl={'cipher': 'AES128-GCM-SHA256'}), dict(ssl={'cipher': 'ECDHE-RSA-AES128-SHA'}),
                    dict(ssl={'cipher_tls13': 'TLS_AES_128_GCM_SHA256:invalid'}),
                    dict(ssl={'cipher_tls13': 'TLS_AES_128_GCM_SHA256:'}),
@@ -79,6 +80,10 @@ def config_checks(directory, cert, key):
     validate(example, True)
     Path(key).chmod(0o600)
     validate({**example, 'preconnect_size': 1})
+    for profile in ['firefox120', 'chrome120', 'ios14', 'firefox', 'chrome', 'ios']:
+        validate({**base, 'ssl': dict(profile=profile, verify=False)})
+        validate({**base, 'ssl': dict(verify_hostname=False, profile=profile)})
+        validate({**example, 'ssl': {**example['ssl'], 'profile': profile}})
     validate({**example, 'tcp': dict(fast_open=True, fast_open_qlen=0)})
     validate({**example, 'tcp': dict(fast_open=True, fast_open_qlen=7)}, True)
     validate({**example, 'mysql': {'enabled': True}})

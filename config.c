@@ -89,6 +89,24 @@ static int read_ssl(sjson_node *obj, config_t *cfg)
         if (sjson_find_member(obj, node->key) != node) {
             return invalid("duplicate ssl key");
         }
+        if (!strcmp(node->key, "profile")) {
+            if (cfg->run_type != RUN_CLIENT || node->tag != SJSON_STRING) {
+                return invalid("ssl.profile");
+            }
+            const char *name = node->string_;
+            if (!strcmp(name, "default")) {
+                cfg->ssl.profile = TLS_PROFILE_DEFAULT;
+            } else if (!strcmp(name, "firefox120") || !strcmp(name, "firefox")) {
+                cfg->ssl.profile = TLS_PROFILE_FIREFOX120;
+            } else if (!strcmp(name, "chrome120") || !strcmp(name, "chrome")) {
+                cfg->ssl.profile = TLS_PROFILE_CHROME120;
+            } else if (!strcmp(name, "ios14") || !strcmp(name, "ios")) {
+                cfg->ssl.profile = TLS_PROFILE_IOS14;
+            } else {
+                return invalid("ssl.profile");
+            }
+            continue;
+        }
         STRING(cfg->ssl, cert)
         STRING(cfg->ssl, key)
         STRING(cfg->ssl, key_password)
@@ -150,6 +168,20 @@ static int read_ssl(sjson_node *obj, config_t *cfg)
             continue;
         }
         return invalid("unknown ssl option");
+    }
+    /* Apply profile defaults after parsing so explicit settings win in any order. */
+    if (cfg->ssl.profile != TLS_PROFILE_DEFAULT) {
+        if (!cfg->ssl.verify || !cfg->ssl.verify_hostname) {
+            return invalid("ssl.profile requires verify and verify_hostname");
+        }
+        if (!sjson_find_member(obj, "session_ticket")) {
+            cfg->ssl.session_ticket = cfg->ssl.profile != TLS_PROFILE_IOS14;
+        }
+        if (!sjson_find_member(obj, "alpn")) {
+            static const unsigned char protocols[] = "\x02h2\x08http/1.1";
+            cfg->ssl.alpn_len = sizeof(protocols) - 1;
+            memcpy(cfg->ssl.alpn, protocols, cfg->ssl.alpn_len);
+        }
     }
     return 0;
 }

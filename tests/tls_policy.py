@@ -95,6 +95,88 @@ def check_policy(work, cert, key, expired):
         assert 0 < stats['server_cert_remaining_s'] <= 86400
 
 
+def check_client_profile(work, cert, key, profile, alias):
+    tls = dict(cert=cert, sni='localhost', profile=profile)
+    ios = profile == 'ios14'
+    cfg = work / 'profile.json'
+    cfg.write_text(json.dumps(dict(run_type='client', remote_addr=HOST, password=['test'], ssl=tls)))
+    result = subprocess.run([BINARY, '-t', '-c', cfg], capture_output=True, timeout=4)
+    if b'requires OpenSSL 3.0+' in result.stderr and '--require-groups' not in sys.argv:
+        assert result.returncode == 1
+        return
+    assert result.returncode == 0, result.stderr
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.options &= ~ssl.OP_CIPHER_SERVER_PREFERENCE
+    ctx.set_ciphers('ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256')
+    ctx.set_alpn_protocols(['h2', 'http/1.1'])
+    with socket.socket() as listener, tempfile.TemporaryFile() as log:
+        listener.bind((HOST, 0))
+        listener.listen()
+        listener.settimeout(4)
+        with proxy(work, 'client', tls, listener.getsockname()[1], stderr=log) as (port, proc):
+            def handshake(alpn, cipher):
+                with socket.create_connection((HOST, port), timeout=4) as sock:
+                    request(sock, 80)
+                    with listener.accept()[0] as raw:
+                        raw.settimeout(4)
+                        with ctx.wrap_socket(raw, server_side=True) as stream:
+                            assert stream.selected_alpn_protocol() == alpn
+                            assert stream.cipher()[0] == cipher
+                            assert stream.recv(1)
+
+            aes128 = 'ECDHE-RSA-AES128-GCM-SHA256'
+            aes256 = 'ECDHE-RSA-AES256-GCM-SHA384'
+            handshake('h2', aes256 if ios else aes128)
+            path = work / 'client.json'
+            config = json.loads(path.read_text())
+            config['ssl'] = dict(alpn=[], session_ticket=False, cipher=aes128 if ios else aes256,
+                                 curves='P-256', **tls)
+            path.write_text(json.dumps(config))
+            proc.send_signal(signal.SIGHUP)
+            wait_stats(proc, log, reloads=1)
+            handshake(None, aes128 if ios else aes256)
+            wait_stats(proc, log, tls12=2, suite_c02f=1, suite_c030=1)
+
+    with socket.socket() as target, tempfile.TemporaryFile() as log:
+        target.bind((HOST, 0))
+        target.listen()
+        target.settimeout(4)
+        tls['profile'] = alias
+        # Exclude AES-128 so the second preference distinguishes Firefox from Chrome/iOS.
+        server_tls = dict(cert=cert, key=key, min_version='1.3', session_ticket=True,
+                          prefer_server_cipher=False,
+                          cipher_tls13='TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256')
+        with proxy(work, 'server', server_tls) as (server, _), \
+                proxy(work, 'client', tls, server, stderr=log) as (client, proc):
+            def exchange_twice():
+                for _ in range(2):
+                    with tunnel(client, target) as (source, dest):
+                        dest.sendall(b'x')
+                        assert source.recv(1) == b'x'
+
+            exchange_twice()
+            stats = wait_stats(proc, log, tls13=2, tls_resumed=int(not ios), verify_chain_enabled=1,
+                               verify_name_enabled=1)
+            assert stats['suite_1303' if alias == 'firefox' else 'suite_1302'] == 2, stats
+            if ios:
+                path = work / 'client.json'
+                config = json.loads(path.read_text())
+                config['ssl']['session_ticket'] = True
+                path.write_text(json.dumps(config))
+                proc.send_signal(signal.SIGHUP)
+                wait_stats(proc, log, reloads=1)
+                exchange_twice()
+                wait_stats(proc, log, tls13=4, tls_resumed=1)
+        with proxy(work, 'server', server_tls) as (server, _), \
+                proxy(work, 'client', dict(tls, sni='wrong.invalid'), server, stderr=log) as (client, proc), \
+                socket.create_connection((HOST, client), timeout=4) as sock:
+            request(sock, target.getsockname()[1])
+            assert sock.recv(1) == b''
+            wait_stats(proc, log, tls_ok=0, verify_name=1)
+
+
 def check_metrics(work, cert, key):
     with socket.socket() as target:
         target.bind((HOST, 0))
@@ -125,3 +207,5 @@ with tempfile.TemporaryDirectory() as tmp:
     future = dated_leaf(work, key, 3)
     check_dates(work, key, future, 'verify_future')
     check_metrics(work, cert, key)
+    for profile, alias in [('firefox120', 'firefox'), ('chrome120', 'chrome'), ('ios14', 'ios')]:
+        check_client_profile(work, cert, key, profile, alias)

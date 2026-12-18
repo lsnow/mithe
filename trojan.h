@@ -47,6 +47,13 @@ typedef enum {
     RUN_SERVER
 } run_type_t;
 
+typedef enum {
+    TLS_PROFILE_DEFAULT,
+    TLS_PROFILE_FIREFOX120,
+    TLS_PROFILE_CHROME120,
+    TLS_PROFILE_IOS14
+} tls_profile_t;
+
 typedef struct {
     run_type_t run_type;
     char local_addr[256];
@@ -106,6 +113,7 @@ typedef struct {
         size_t override_count;
         bool reuse_session;
         bool session_ticket;
+        tls_profile_t profile;
         long session_timeout;
         char plain_http_response[512];
         char curves[256];

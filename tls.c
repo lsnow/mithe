@@ -254,6 +254,72 @@ static bool configure_tls13(SSL_CTX *ctx, const char *list)
 }
 #endif
 
+/* Negotiation preferences only. The same AEAD and verification policy applies
+ * to every profile; OpenSSL remains responsible for the handshake itself. */
+static bool configure_profile(SSL_CTX *ctx, config_t *cfg)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(OPENSSL_NO_TLS1_3)
+    static const char *const suites[] = {
+        [TLS_PROFILE_FIREFOX120] =
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
+        [TLS_PROFILE_CHROME120] =
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305",
+        [TLS_PROFILE_IOS14] =
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:"
+            "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305"
+    };
+    static const char *const groups[] = {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+        [TLS_PROFILE_FIREFOX120] = "*X25519:*P-256:P-384:P-521:ffdhe2048:ffdhe3072",
+#else
+        [TLS_PROFILE_FIREFOX120] = "X25519:P-256:P-384:P-521:ffdhe2048:ffdhe3072",
+#endif
+        [TLS_PROFILE_CHROME120] = "X25519:P-256:P-384",
+        [TLS_PROFILE_IOS14] = "X25519:P-256:P-384:P-521"
+    };
+    tls_profile_t profile = cfg->ssl.profile;
+    bool firefox = profile == TLS_PROFILE_FIREFOX120;
+    if (!cfg->ssl.cipher[0]) {
+        strcpy(cfg->ssl.cipher, suites[profile]);
+    }
+    if (!cfg->ssl.cipher_tls13[0]) {
+        strcpy(cfg->ssl.cipher_tls13, firefox ?
+               "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384" :
+               "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
+    }
+    if (!cfg->ssl.curves[0]) {
+        strcpy(cfg->ssl.curves, groups[profile]);
+    }
+    const char *signatures = firefox ?
+        "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:"
+        "rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:"
+        "rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512" :
+        "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:"
+        "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:"
+        "rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
+    if (!SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) ||
+        !SSL_CTX_set1_sigalgs_list(ctx, signatures)) {
+        return false;
+    }
+#ifndef OPENSSL_NO_OCSP
+    if (SSL_CTX_set_tlsext_status_type(ctx, TLSEXT_STATUSTYPE_ocsp) != 1) {
+        return false;
+    }
+#endif
+    return true;
+#else
+    (void)ctx;
+    (void)cfg;
+    fprintf(stderr, "ssl.profile requires OpenSSL 3.0+ with TLS 1.3\n");
+    return false;
+#endif
+}
+
 SSL_CTX *tls_context_new(config_t *cfg)
 {
     bool server = cfg->run_type == RUN_SERVER;
@@ -268,6 +334,10 @@ SSL_CTX *tls_context_new(config_t *cfg)
 #ifdef SSL_OP_NO_RENEGOTIATION
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
 #endif
+    field = "ssl.profile";
+    if (cfg->ssl.profile != TLS_PROFILE_DEFAULT && !configure_profile(ctx, cfg)) {
+        goto fail;
+    }
     field = "ssl.cipher";
     if (!configure_tls12(ctx, cfg->ssl.cipher)) {
         goto fail;
