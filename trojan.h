@@ -388,9 +388,12 @@ int client_init(server_context_t *ctx);
 void client_handle_accept(server_context_t *ctx);
 void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events);
 int client_init_pool(server_context_t *ctx);
-void client_pool_send(server_context_t *ctx, connection_t *conn, const uint8_t *data, size_t len);
+int client_pool_send(server_context_t *ctx, connection_t *conn, const uint8_t *data, size_t len);
 void client_pool_flush(server_context_t *ctx);
 void client_pool_cleanup(server_context_t *ctx);
+void client_pool_maintain(void);
+bool client_is_pool_connection(connection_t *conn);
+int client_pool_get_epoll_fd(int idx);
 
 /* Server functions with session */
 int server_init(server_context_t *ctx);
