@@ -17,7 +17,7 @@ SOURCE = COMMON + [
     'packaging/release.py', 'packaging/trojan-c@.service.in', 'packaging/trojan-c.conf',
     'tests/benchmark.py', 'tests/install.py', 'tests/interop.py', 'tests/loopback.py',
     'tests/mock_dns.c', 'tests/security.py', 'tests/reload.py', 'tests/resumption.py',
-    'tests/preconnect.py', 'tests/control.py',
+    'tests/preconnect.py', 'tests/control.py', 'tests/ctl.py', 'ctl.c',
 ]
 
 
@@ -33,7 +33,7 @@ def archive(out, name, src, paths, epoch):
             info = tarfile.TarInfo(f'{name}/{rel}')
             info.size = item.stat().st_size
             info.mtime = epoch
-            info.mode = 0o755 if rel == 'trojan' else 0o644
+            info.mode = 0o755 if rel in ('trojan', 'trojan-ctl') else 0o644
             with item.open('rb') as stream:
                 tar.addfile(info, stream)
     return path
@@ -61,12 +61,13 @@ def build(source, work, out, version, compiler, epoch):
     name = f'trojan-c-{version}-linux-{arch}'
     if (out / f'{name}.tar.gz').exists():
         raise ValueError(f'Duplicate architecture: {arch}')
-    result = archive(out, name, src, COMMON + ['trojan'], epoch)
+    result = archive(out, name, src, COMMON + ['trojan', 'trojan-ctl'], epoch)
     with tarfile.open(result) as tar:
         tar.extractall(work, filter='data')
     binary = work / name / 'trojan'
-    if subprocess.check_output([binary, '-v'], text=True).strip() != f'trojan {version}':
-        raise ValueError('Binary version does not match VERSION')
+    for exe in (binary, binary.with_name('trojan-ctl')):
+        if architecture(exe) != arch or subprocess.check_output([exe, '-v'], text=True).strip() != f'{exe.name} {version}':
+            raise ValueError(f'{exe.name} architecture or version mismatch')
     subprocess.run([binary, '-t', '-c', binary.parent / 'client.json.example'], check=True)
     print(f'Validated {result.name}', flush=True)
 

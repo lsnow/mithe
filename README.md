@@ -69,7 +69,7 @@ The service templates and installation rules are in the source archive.
 
 ### Packaging and systemd (optional)
 
-Both build systems install `bin/trojan` and `share/trojan/examples/` under the
+Both build systems install `bin/trojan`, `bin/trojan-ctl` and `share/trojan/examples/` under the
 selected prefix. They never install live passwords, keys or `/etc` configuration.
 Check for an existing `trojan` binary before installing to a distribution prefix.
 The systemd template and sysusers definition are opt-in:
@@ -185,6 +185,34 @@ The following additional counters help distinguish failure stages:
 | `preconnect_ready`, `preconnect_pending` | Idle TLS sockets and speculative DNS/connect/handshake operations. |
 | `preconnect_hits`, `preconnect_misses` | Eligible requests assigned an idle socket or sent through the regular dial path. |
 | `preconnect_expired`, `preconnect_failed` | Unused sockets retired at the idle deadline and failures before assignment, including peer disconnects. |
+
+### Command-line management with `trojan-ctl`
+
+The standalone C client uses the local socket below. It does not read proxy
+configuration files, passwords or keys. Build it alone with `make trojan-ctl`
+or `meson compile -C builddir trojan-ctl`. It is also included in normal builds
+and binary release archives. Enable `control_socket` on the instance first;
+the default CLI path is `/run/trojan-c-client/control.sock`. Run as the service
+user or root. Use `-s` to select a different instance.
+
+```bash
+trojan-ctl ping
+trojan-ctl status
+trojan-ctl stats --watch --interval 2
+trojan-ctl stats --json
+trojan-ctl -s /run/trojan-c-server/control.sock reload
+```
+
+`-j`/`--json` prints the original v1 reply, including any rejection, as one
+JSON object per line. `-w`/`--watch` repeats `stats` only. It opens a fresh
+connection for every sample, waits `-i`/`--interval` seconds (1–3600, default 1)
+between samples and stops on Ctrl+C, SIGTERM or a request failure. Use
+`-t`/`--timeout` to bound each socket operation (1–60 seconds, default 5).
+`reload` is never retried automatically. If the reply is lost, check the
+instance's `stats` or journal before retrying.
+
+Exit codes: **0** success, **1** transport or protocol failure, **2** invalid
+arguments, **3** request rejected by the daemon. Local diagnostics go to stderr.
 
 ### Local management socket (Linux, optional)
 

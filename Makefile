@@ -25,10 +25,13 @@ OBJS := $(addprefix $(OBJDIR)/,$(SRCS:.c=.o))
 TARGET = trojan
 
 .PHONY: all clean test install uninstall FORCE
-all: $(TARGET)
+all: $(TARGET) trojan-ctl
 
-$(TARGET): $(OBJDIR)/trojan FORCE
+$(TARGET) trojan-ctl: %: $(OBJDIR)/% FORCE
 	cp -f $< $@
+
+$(OBJDIR)/trojan-ctl: $(OBJDIR)/ctl.o
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $< -o $@
 
 $(OBJDIR)/trojan: $(OBJS) sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
@@ -37,16 +40,17 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HARDEN_CFLAGS) -c $< -o $@
 
--include $(OBJS:.o=.d)
+-include $(OBJS:.o=.d) $(OBJDIR)/ctl.d
 
 $(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=getaddrinfo $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
 
-test: $(TARGET) $(OBJDIR)/test-dns
+test: all $(OBJDIR)/test-dns
 	./$(TARGET) -t -c client.json.example
 	python3 -B tests/security.py ./$(TARGET)
 	python3 -B tests/reload.py ./$(TARGET)
 	python3 -B tests/control.py ./$(TARGET)
+	python3 -B tests/ctl.py ./$(TARGET) ./trojan-ctl
 	python3 -B tests/resumption.py ./$(TARGET)
 	python3 -B tests/preconnect.py ./$(TARGET)
 	python3 tests/loopback.py ./$(TARGET)
@@ -55,7 +59,7 @@ test: $(TARGET) $(OBJDIR)/test-dns
 
 clean:
 	rm -rf build/make-release build/make-debug build/make-release-* build/make-debug-*
-	rm -f $(TARGET) $(SRCS:.c=.o)
+	rm -f $(TARGET) trojan-ctl $(SRCS:.c=.o)
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -65,8 +69,8 @@ UNITDIR = $(PREFIX)/lib/systemd/system
 SYSUSERSDIR = $(PREFIX)/lib/sysusers.d
 WITH_SYSTEMD ?= 0
 
-install: $(TARGET)
-	install -Dm755 $(TARGET) "$(DESTDIR)$(BINDIR)/$(TARGET)"
+install: all
+	install -Dm755 $(TARGET) trojan-ctl -t "$(DESTDIR)$(BINDIR)"
 	install -Dm644 client.json.example server.json.example -t "$(DESTDIR)$(EXAMPLESDIR)"
 	install -Dm644 LICENSE THIRD_PARTY_NOTICES -t "$(DESTDIR)$(LICENSEDIR)"
 ifeq ($(WITH_SYSTEMD),1)
@@ -76,7 +80,7 @@ ifeq ($(WITH_SYSTEMD),1)
 endif
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)"
+	rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)" "$(DESTDIR)$(BINDIR)/trojan-ctl"
 	rm -f "$(DESTDIR)$(LICENSEDIR)/LICENSE" "$(DESTDIR)$(LICENSEDIR)/THIRD_PARTY_NOTICES"
 	rm -f "$(DESTDIR)$(EXAMPLESDIR)/client.json.example" "$(DESTDIR)$(EXAMPLESDIR)/server.json.example"
 ifeq ($(WITH_SYSTEMD),1)

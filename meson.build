@@ -44,6 +44,14 @@ trojan_exe = executable('trojan',
     install_dir : get_option('bindir')
 )
 
+ctl_exe = executable('trojan-ctl', 'ctl.c',
+    pie : true,
+    c_args : c_args,
+    link_args : link_args,
+    install : true,
+    install_dir : get_option('bindir')
+)
+
 test('client config', trojan_exe, args : ['-t', '-c', files('client.json.example')[0]])
 python = find_program('python3', required : false)
 if python.found() and find_program('openssl', required : false).found()
@@ -53,6 +61,8 @@ if python.found() and find_program('openssl', required : false).found()
         args : ['-B', files('tests/reload.py')[0], trojan_exe])
     test('Local management socket', python,
         args : ['-B', files('tests/control.py')[0], trojan_exe])
+    test('Local management CLI', python,
+        args : ['-B', files('tests/ctl.py')[0], trojan_exe, ctl_exe])
     test('TLS session resumption', python,
         args : ['-B', files('tests/resumption.py')[0], trojan_exe])
     test('Single-use TLS preconnections', python,
