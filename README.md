@@ -423,6 +423,28 @@ This implementation follows the [Trojan Protocol](https://trojan-gfw.github.io/t
 
 ## Security Notes
 
+### Local hardening defaults
+
+- Make and Meson enable PIE, strong stack protection, full RELRO, a non-executable
+  stack and format-security checks. Release builds request `_FORTIFY_SOURCE=2`
+  unless supplied by the toolchain flags. Actual fortification depends on libc
+  and optimization. The security tests check ELF properties when `readelf` is available.
+- Before reading credentials, the process sets `umask 0077`, `no_new_privs`
+  and both core size limits to zero. This does not drop existing privileges.
+  Use a dedicated unprivileged account. Linux may ignore `RLIMIT_CORE` when
+  piping dumps to a collector; review the host's dump policy separately.
+- The service template further restricts namespace creation, executable writable
+  memory, kernel logs, clock and hostname changes. Test custom OpenSSL providers
+  with these restrictions before deployment.
+- The JSON input must be a regular file, not world-writable. Server PEM keys
+  must be regular files without group write or world read/write permissions.
+  Prefer `0600` for owner-only files or `0640` with a trusted service group.
+  Protect parent directories and renewal hooks as well. Symlinks are allowed;
+  permissions are checked on the opened file at startup, `-t` and reload.
+- TLS compression is disabled, as is renegotiation when supported by OpenSSL.
+
+### Deployment
+
 - Always use a valid TLS certificate on the server (Let's Encrypt recommended)
 - Use strong, unique passwords
 - Server will redirect invalid requests to the fallback address (acts like a normal HTTPS server)

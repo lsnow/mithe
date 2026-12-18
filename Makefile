@@ -3,11 +3,16 @@ VERSION := $(strip $(file <VERSION))
 CPPFLAGS += -D_GNU_SOURCE -DTROJAN_VERSION='"$(VERSION)"'
 CFLAGS += -Wall -Wextra -std=c99 -MMD -MP
 LDLIBS += -lssl -lcrypto -lpthread
+HARDEN_CFLAGS = -fPIE -fstack-protector-strong -Wformat=2 -Werror=format-security
+HARDEN_LDFLAGS = -pie -Wl,-z,relro,-z,now,-z,noexecstack
 MODE ?= release
 ifeq ($(MODE),debug)
 CFLAGS += -Og -g
 else
 CFLAGS += -O2
+ifeq ($(filter -D_FORTIFY_SOURCE% -U_FORTIFY_SOURCE,$(CPPFLAGS) $(CFLAGS)),)
+HARDEN_CFLAGS += -D_FORTIFY_SOURCE=2
+endif
 endif
 ifneq ($(SANITIZE),)
 CFLAGS += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer -g
@@ -26,16 +31,16 @@ $(TARGET): $(OBJDIR)/trojan FORCE
 	cp -f $< $@
 
 $(OBJDIR)/trojan: $(OBJS) sources.txt
-	$(CC) $(LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
 
 $(OBJDIR)/%.o: %.c Makefile VERSION
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(HARDEN_CFLAGS) -c $< -o $@
 
 -include $(OBJS:.o=.d)
 
 $(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
-	$(CC) $(LDFLAGS) -Wl,--wrap=getaddrinfo $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=getaddrinfo $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
 
 test: $(TARGET) $(OBJDIR)/test-dns
 	./$(TARGET) -t -c client.json.example

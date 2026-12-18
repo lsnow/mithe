@@ -1,5 +1,9 @@
 #include "trojan.h"
 #include <openssl/err.h>
+#include <openssl/pem.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* Never prompt on stdin when a daemon or a configuration check loads a key. */
 static int pem_password(char *out, int size, int writing, void *arg)
@@ -16,13 +20,36 @@ static int pem_password(char *out, int size, int writing, void *arg)
 
 static int server_credentials(SSL_CTX *ctx, const config_t *cfg)
 {
+    int fd = open(cfg->ssl.key, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) {
+        perror("Cannot open ssl.key");
+        return 0;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        (st.st_mode & (S_IWGRP | S_IROTH | S_IWOTH))) {
+        fprintf(stderr, "ssl.key must be a protected regular file (use 0600 or 0640)\n");
+        close(fd);
+        return 0;
+    }
+    /* Read the checked descriptor, including when a certificate symlink rotates. */
+    BIO *input = BIO_new_fd(fd, BIO_CLOSE);
+    if (!input) {
+        close(fd);
+        return 0;
+    }
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(input, NULL, pem_password, (void *)cfg->ssl.key_password);
+    BIO_free(input);
+    if (!key) {
+        return 0;
+    }
     SSL_CTX_set_default_passwd_cb(ctx, pem_password);
     SSL_CTX_set_default_passwd_cb_userdata(ctx, (void *)cfg->ssl.key_password);
     int ok = SSL_CTX_use_certificate_chain_file(ctx, cfg->ssl.cert) &&
-             SSL_CTX_use_PrivateKey_file(ctx, cfg->ssl.key, SSL_FILETYPE_PEM) &&
-             SSL_CTX_check_private_key(ctx);
+             SSL_CTX_use_PrivateKey(ctx, key) && SSL_CTX_check_private_key(ctx);
     SSL_CTX_set_default_passwd_cb_userdata(ctx, NULL);
     SSL_CTX_set_default_passwd_cb(ctx, NULL);
+    EVP_PKEY_free(key);
     return ok;
 }
 
@@ -50,6 +77,10 @@ SSL_CTX *tls_context_new(const config_t *cfg)
     if (!ctx || !SSL_CTX_set_min_proto_version(ctx, cfg->ssl.min_version)) {
         goto fail;
     }
+    SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+#ifdef SSL_OP_NO_RENEGOTIATION
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+#endif
     field = "ssl.cipher";
     if (cfg->ssl.cipher[0] && !SSL_CTX_set_cipher_list(ctx, cfg->ssl.cipher)) {
         goto fail;

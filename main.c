@@ -2,6 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "trojan.h"
 
@@ -103,11 +106,19 @@ int main(int argc, char *argv[])
         }
     }
 
+    /* Apply before loading secrets and before spawning resolver threads. */
+    umask(0077);
+    const struct rlimit no_core = {0, 0};
+    if (setrlimit(RLIMIT_CORE, &no_core) < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) < 0) {
+        perror("Cannot apply process restrictions");
+        return 1;
+    }
+
     int status = 1;
     server_ctx.config_path = config_file;
     server_ctx.config = load_generation(config_file);
     if (!server_ctx.config) {
-        fprintf(stderr, "Failed to load config: %s\n", config_file);
+        fprintf(stderr, "Failed to load configuration or TLS credentials\n");
         return 1;
     }
     server_ctx.ssl_ctx = server_ctx.config->tls;

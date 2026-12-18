@@ -69,6 +69,9 @@ def check(work, target, fallback, datagram):
         for bad in ['{', dict(scfg, stats_interval=-1), dict(scfg, ssl=dict(cert=cert, key=new_key)),
                     dict(scfg, local_port=1), dict(scfg, tcp={'reuse_port': True})]:
             reload_config(sp, server_log, bad, False)
+        Path(key).chmod(0o644)
+        assert 'TLS credentials' in reload_config(sp, server_log, scfg, False)
+        Path(key).chmod(0o600)
         roundtrip()
         with tunnel(client, target):
             pass
@@ -110,7 +113,7 @@ def check(work, target, fallback, datagram):
         assert report['limit'] == 10 and report['reloads'] == 2 and report['peak'] >= 3, report
         assert report['tls_ok'] >= 3 and report['tls_failed'] >= 1, report
         report = stats(sp, server_log)
-        assert report['reload_failed'] == 5 and report['reloads'] == 1, report
+        assert report['reload_failed'] == 6 and report['reloads'] == 1, report
         assert report['fallbacks'] == 1 and report['dns_queries'] >= 1, report
         # A pending SOCKS request must still dial its original upstream after a reload.
         with socket.socket() as refused, socket.create_connection((HOST, client), timeout=3) as pending:

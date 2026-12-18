@@ -13,8 +13,14 @@ project('trojan', 'c',
 # Compiler flags
 c_args = [
     '-D_GNU_SOURCE',
+    '-fstack-protector-strong', '-Wformat=2', '-Werror=format-security',
     '-DTROJAN_VERSION="' + meson.project_version() + '"'
 ]
+
+link_args = ['-Wl,-z,relro,-z,now,-z,noexecstack']
+if get_option('optimization') != '0' and not ' '.join(get_option('c_args')).contains('FORTIFY_SOURCE')
+    c_args += ['-D_FORTIFY_SOURCE=2']
+endif
 
 # Dependencies
 openssl_dep = dependency('openssl', version : '>=1.1.0')
@@ -30,7 +36,9 @@ inc_dirs = include_directories('.')
 trojan_exe = executable('trojan',
     sources,
     include_directories : inc_dirs,
+    pie : true,
     c_args : c_args,
+    link_args : link_args,
     dependencies : [openssl_dep, threads_dep],
     install : true,
     install_dir : get_option('bindir')
@@ -48,8 +56,9 @@ if python.found() and find_program('openssl', required : false).found()
     test('UDP loopback and framing', python, args : [loopback, trojan_exe, '--udp'])
     dns_test = executable('test-dns', 'tests/mock_dns.c',
         objects : trojan_exe.extract_all_objects(recursive : true),
+        pie : true,
         c_args : c_args,
-        link_args : ['-Wl,--wrap=getaddrinfo'],
+        link_args : link_args + ['-Wl,--wrap=getaddrinfo'],
         dependencies : [openssl_dep, threads_dep],
         build_by_default : false)
     test('DNS retry, cache and timeout', python, args : [loopback, dns_test, '--dns'])

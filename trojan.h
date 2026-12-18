@@ -258,6 +258,9 @@ SSL_CTX *tls_context_new(const config_t *cfg);
 
 /* Log functions */
 void log_init(log_level_t level);
+#if defined(__GNUC__)
+__attribute__((format(printf, 2, 3)))
+#endif
 void log_msg(log_level_t level, const char *fmt, ...);
 #define LOG_INFO(...) log_msg(LOG_INFO, __VA_ARGS__)
 #define LOG_WARN(...) log_msg(LOG_WARN, __VA_ARGS__)

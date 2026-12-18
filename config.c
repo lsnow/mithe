@@ -1,6 +1,9 @@
 #define SJSON_IMPLEMENT
 #include <arpa/inet.h>
 #include <limits.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,9 +268,21 @@ static int parse_config(sjson_node *root, config_t *cfg)
 
 int config_load(const char *filename, config_t *cfg)
 {
-    FILE *fp = fopen(filename, "rb");
+    /* Inspect the opened file, not a pathname that can change during reload. */
+    int fd = open(filename, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) {
+        perror("Cannot open configuration");
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || (st.st_mode & S_IWOTH)) {
+        fprintf(stderr, "Configuration must be a regular file without world-write permission\n");
+        close(fd);
+        return -1;
+    }
+    FILE *fp = fdopen(fd, "rb");
     if (!fp) {
-        perror(filename);
+        close(fd);
         return -1;
     }
     char *buf = malloc(CONFIG_BYTES + 1);

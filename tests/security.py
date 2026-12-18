@@ -1,6 +1,9 @@
 """Local configuration, authentication, admission and shutdown checks."""
 from contextlib import closing
 import json
+import os
+import re
+import shutil
 from pathlib import Path
 import resource
 import select
@@ -11,6 +14,19 @@ import tempfile
 import time
 
 from loopback import BINARY, HOST, associate, certificate, proxy, receive, tunnel
+
+
+def check_elf():
+    if not shutil.which('readelf'):
+        print('Skipping ELF checks: readelf unavailable')
+        return
+    report = subprocess.check_output(['readelf', '-W', '-h', '-l', '-d', '-s', BINARY],
+                                     env={**os.environ, 'LC_ALL': 'C'}, text=True)
+    assert re.search(r'Type:\s+DYN\b', report) and 'INTERP' in report, 'expected PIE'
+    assert 'GNU_RELRO' in report and re.search(r'BIND_NOW|FLAGS_1.*\bNOW\b', report), 'expected full RELRO'
+    stack = next(line for line in report.splitlines() if 'GNU_STACK' in line)
+    assert 'RW' in stack.split(), stack
+    assert '__stack_chk_fail' in report, 'missing stack protector'
 
 
 def config_checks(directory, cert, key):
@@ -26,6 +42,13 @@ def config_checks(directory, cert, key):
 
     base = dict(run_type='client', remote_addr=HOST, password=['not-for-logs'])
     validate(base, True)
+    path.chmod(0o606)
+    validate(base)
+    path.chmod(0o600)
+    fifo = directory / 'config.fifo'
+    os.mkfifo(fifo)
+    result = subprocess.run([BINARY, '-t', '-c', fifo], capture_output=True, timeout=3)
+    assert result.returncode == 1 and b'regular file' in result.stderr
     for fields in [dict(run_type='other'), dict(remote_addr=''), dict(local_addr='invalid'),
                    dict(local_port=0), dict(remote_port=65536), dict(idle_timeout=-1),
                    dict(log_level=1.5), dict(max_connections=0), dict(max_udp_sessions=-1),
@@ -43,6 +66,12 @@ def config_checks(directory, cert, key):
     example['ssl'].update(cert=cert, key=key, alpn_port_override={'h2': 81})
     example['mysql'] = dict(enabled=False, server_addr=HOST, database='trojan')
     validate(example, True)
+    for mode in (0o644, 0o660):
+        Path(key).chmod(mode)
+        validate(example)
+    Path(key).chmod(0o640)
+    validate(example, True)
+    Path(key).chmod(0o600)
     validate({**example, 'mysql': {'enabled': True}})
     validate({**example, 'ssl': {**example['ssl'], 'alpn_port_override': {'h2': 65536}}})
     validate({**example, 'ssl': {**example['ssl'], 'alpn': ['x' * 256]}})
@@ -90,7 +119,11 @@ def check_server_options(directory, cert, key):
 
 
 def check_limits(directory):
-    with proxy(directory, 'client', {}, max_connections=2) as (port, _):
+    with proxy(directory, 'client', {}, max_connections=2) as (port, proc):
+        status = Path(f'/proc/{proc.pid}/status').read_text()
+        assert re.search(r'^NoNewPrivs:\s+1$', status, re.M)
+        assert re.search(r'^Umask:\s+0077$', status, re.M)
+        assert resource.prlimit(proc.pid, resource.RLIMIT_CORE) == (0, 0)
         with closing(greeting(port)), closing(greeting(port)):
             with socket.create_connection((HOST, port), timeout=2) as extra:
                 assert extra.recv(1) == b''
@@ -177,6 +210,7 @@ def check_server(directory, cert, client_tls, server, fallback):
 
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
+    check_elf()
     crt, pem = certificate(work)
     config_checks(work, crt, pem)
     check_server_options(work, crt, pem)
