@@ -45,7 +45,10 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 $(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=getaddrinfo $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
 
-test: all $(OBJDIR)/test-dns
+$(OBJDIR)/test-tfo: $(OBJS) $(OBJDIR)/tests/mock_tfo.o sources.txt
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=setsockopt,--wrap=connect $(OBJS) $(OBJDIR)/tests/mock_tfo.o -o $@ $(LDLIBS)
+
+test: all $(OBJDIR)/test-dns $(OBJDIR)/test-tfo
 	./$(TARGET) -t -c client.json.example
 	python3 -B tests/security.py ./$(TARGET)
 	python3 -B tests/reload.py ./$(TARGET)
@@ -53,6 +56,7 @@ test: all $(OBJDIR)/test-dns
 	python3 -B tests/ctl.py ./$(TARGET) ./trojan-ctl
 	python3 -B tests/resumption.py ./$(TARGET)
 	python3 -B tests/preconnect.py ./$(TARGET)
+	python3 -B tests/tfo.py ./$(TARGET) $(OBJDIR)/test-tfo
 	python3 tests/loopback.py ./$(TARGET)
 	python3 tests/loopback.py ./$(TARGET) --udp
 	python3 tests/loopback.py $(OBJDIR)/test-dns --dns

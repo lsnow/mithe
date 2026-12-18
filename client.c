@@ -16,7 +16,7 @@
 int client_init(server_context_t *ctx)
 {
     config_t *cfg = ctx->config;
-    ctx->listen_fd = create_listening_socket(cfg->local_addr, cfg->local_port, cfg->tcp.reuse_port);
+    ctx->listen_fd = create_listening_socket(ctx);
     if (ctx->listen_fd < 0) {
         LOG_ERROR("Failed to create listening socket on %s:%d: %s",
                   cfg->local_addr, cfg->local_port, strerror(errno));
@@ -145,12 +145,29 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
     dial_start(ctx, remote, conn->config->remote_addr, conn->config->remote_port);
 }
 
-static void handle_handshaking(connection_t *conn, server_context_t *ctx)
+/* Called once before epoll registration for a deferred Fast Open connect.
+ * Only drive OpenSSL here: application writes require both TCP and TLS completion.
+ * Return -1 only for a transport failure during the speculative first write. */
+int client_handshake_step(connection_t *conn, server_context_t *ctx)
 {
+    if (!conn->ssl) {
+        if (setup_tls(conn) < 0) {
+            ctx->tls_failed++;
+            LOG_ERROR("Cannot initialize client TLS");
+            connection_close(conn, ctx);
+            return 0;
+        }
+        if (tls_offer_session(conn->config, conn->ssl)) {
+            ctx->tls_offered++;
+        }
+    }
     ERR_clear_error();
     int ret = SSL_do_handshake(conn->ssl);
     if (ret <= 0) {
         int err = SSL_get_error(conn->ssl, ret);
+        if (conn->state == CONN_STATE_CONNECTING && err == SSL_ERROR_SYSCALL) {
+            return -1;
+        }
         if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
             ctx->tls_failed++;
             long verify = SSL_get_verify_result(conn->ssl);
@@ -163,7 +180,15 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
             }
             connection_close(conn, ctx);
         }
-        return;
+        return 0;
+    }
+    return 1;
+}
+
+static void handshake_complete(connection_t *conn, server_context_t *ctx)
+{
+    if (conn->config->tcp.fast_open) {
+        record_syn_data(ctx, conn->fd);
     }
     ctx->tls_ok++;
     if (SSL_session_reused(conn->ssl)) {
@@ -245,20 +270,13 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         return;
     }
     if (conn->state == CONN_STATE_CONNECTING && (events & EPOLLOUT)) {
-        if (setup_tls(conn) < 0) {
-            ctx->tls_failed++;
-            LOG_ERROR("Cannot initialize client TLS");
-            connection_close(conn, ctx);
-            return;
-        }
-        if (tls_offer_session(conn->config, conn->ssl)) {
-            ctx->tls_offered++;
-        }
         conn->state = CONN_STATE_HANDSHAKING;
         connection_start_timer(ctx, conn);
     }
     if (conn->state == CONN_STATE_HANDSHAKING) {
-        handle_handshaking(conn, ctx);
+        if (client_handshake_step(conn, ctx) > 0) {
+            handshake_complete(conn, ctx);
+        }
     } else if (conn->state == CONN_STATE_PROXYING) {
         connection_relay(conn, ctx, false);
     }

@@ -68,6 +68,7 @@ int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool j
         COUNTER(fallbacks), COUNTER(dns_queries), COUNTER(dns_hits), COUNTER(dns_failed),
         COUNTER(dns_timeouts), COUNTER(dns_full), COUNTER(connect_failed), COUNTER(connect_retries),
         COUNTER(fd_pauses), COUNTER(udp_rejected), COUNTER(reloads), COUNTER(reload_failed),
+        COUNTER(tfo_listener), COUNTER(tfo_attempts), COUNTER(tfo_fallbacks), COUNTER(tfo_syn_data),
         { "preconnect_ready", ctx->preconnect.ready },
         { "preconnect_pending", ctx->preconnect.count - ctx->preconnect.ready },
         { "preconnect_hits", ctx->preconnect.hits }, { "preconnect_misses", ctx->preconnect.misses },

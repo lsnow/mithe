@@ -231,6 +231,8 @@ typedef struct {
     int peak_connections;
     uint64_t tls_ok, tls_failed, verify_failed, fallbacks;
     uint64_t tls_offered, tls_resumed;
+    uint64_t tfo_attempts, tfo_fallbacks, tfo_syn_data;
+    bool tfo_listener;
     uint64_t dns_queries, dns_hits, dns_failed, dns_timeouts, dns_full;
     uint64_t connect_failed, connect_retries, fd_pauses, udp_rejected;
     uint64_t reloads, reload_failed;
@@ -339,7 +341,9 @@ void connection_start_timer(server_context_t *ctx, connection_t *conn);
 connection_t *connection_new(int fd, conn_type_t type);
 void connection_free(connection_t *conn);
 void connection_close(connection_t *conn, server_context_t *ctx);
-int create_listening_socket(const char *addr, uint16_t port, bool reuse_port);
+int create_listening_socket(server_context_t *ctx);
+void record_syn_data(server_context_t *ctx, int fd);
+int client_handshake_step(connection_t *conn, server_context_t *ctx);
 
 /* Client functions with pool */
 void preconnect_fill(server_context_t *ctx, int64_t now);

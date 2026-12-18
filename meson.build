@@ -67,6 +67,15 @@ if python.found() and find_program('openssl', required : false).found()
         args : ['-B', files('tests/resumption.py')[0], trojan_exe])
     test('Single-use TLS preconnections', python,
         args : ['-B', files('tests/preconnect.py')[0], trojan_exe])
+    tfo_test = executable('test-tfo', 'tests/mock_tfo.c',
+        objects : trojan_exe.extract_all_objects(recursive : true),
+        pie : true,
+        c_args : c_args,
+        link_args : link_args + ['-Wl,--wrap=setsockopt,--wrap=connect'],
+        dependencies : [openssl_dep, threads_dep],
+        build_by_default : false)
+    test('TCP Fast Open and ClientHello only', python,
+        args : ['-B', files('tests/tfo.py')[0], trojan_exe, tfo_test])
     loopback = files('tests/loopback.py')[0]
     test('TCP loopback', python, args : [loopback, trojan_exe])
     test('UDP loopback and framing', python, args : [loopback, trojan_exe, '--udp'])

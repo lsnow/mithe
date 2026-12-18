@@ -253,6 +253,9 @@ static int parse_config(sjson_node *root, config_t *cfg)
         NUMBER(*cfg, pool_size, 1, MAX_POOL_SIZE)
         return invalid("unknown option");
     }
+    if (server && cfg->tcp.fast_open && !cfg->tcp.fast_open_qlen) {
+        return invalid("tcp.fast_open_qlen");
+    }
     if (cfg->control_socket[0] && (cfg->control_socket[0] != '/' ||
         cfg->control_socket[strlen(cfg->control_socket) - 1] == '/')) {
         return invalid("control_socket");

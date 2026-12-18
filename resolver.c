@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
@@ -162,7 +163,36 @@ void dial_cancel(server_context_t *ctx, connection_t *conn)
     conn->dial = NULL;
 }
 
-/* Only the epoll thread changes fds. Retry before attaching TLS to the socket. */
+static bool enable_client_tfo(server_context_t *ctx, int fd)
+{
+    ctx->tfo_attempts++;
+#ifdef TCP_FASTOPEN_CONNECT
+    int on = 1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &on, sizeof(on)) == 0) {
+        return true;
+    }
+#else
+    (void)fd;
+#endif
+    ctx->tfo_fallbacks++;
+    if (ctx->tfo_fallbacks == 1) {
+        LOG_WARN("TCP_FASTOPEN_CONNECT unavailable; using ordinary TCP");
+    }
+    return false;
+}
+
+/* An SSL object can exist during the dial only for a deferred Fast Open.
+ * Retry this address once on a fresh socket without TFO or pending TLS state. */
+static void discard_fast_open(server_context_t *ctx, connection_t *conn)
+{
+    SSL_free(conn->ssl);
+    conn->ssl = NULL;
+    close(conn->fd);
+    conn->fd = -1;
+    conn->dial->next--;
+    ctx->tfo_fallbacks++;
+}
+
 void dial_retry(server_context_t *ctx, connection_t *conn)
 {
     struct dial *d = conn->dial;
@@ -179,15 +209,22 @@ void dial_retry(server_context_t *ctx, connection_t *conn)
         }
         d->addresses = ordered;
     }
+    bool retry_plain = conn->ssl != NULL;
     if (conn->fd >= 0) {
         epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
-        close(conn->fd);
-        conn->fd = -1;
+        if (retry_plain) {
+            discard_fast_open(ctx, conn);
+        } else {
+            close(conn->fd);
+            conn->fd = -1;
+        }
     }
     while (d->next < d->addresses.count) {
-        if (d->next) {
+        bool try_tfo = !retry_plain && conn->type == CONN_TYPE_CLIENT && conn->config->tcp.fast_open;
+        if (d->next && !retry_plain) {
             ctx->connect_retries++;
         }
+        retry_plain = false;
         struct sockaddr_storage addr = d->addresses.addr[d->next++];
         socklen_t len;
         if (addr.ss_family == AF_INET) {
@@ -201,12 +238,33 @@ void dial_retry(server_context_t *ctx, connection_t *conn)
         if (fd < 0) {
             continue;
         }
-        if (connect(fd, (struct sockaddr *)&addr, len) < 0 && errno != EINPROGRESS) {
-            close(fd);
+        bool tfo = try_tfo && enable_client_tfo(ctx, fd);
+        conn->fd = fd;
+        int rc = connect(fd, (struct sockaddr *)&addr, len);
+        if (rc < 0 && errno != EINPROGRESS) {
+            if (tfo) {
+                discard_fast_open(ctx, conn);
+                retry_plain = true;
+            } else {
+                close(fd);
+                conn->fd = -1;
+            }
             continue;
         }
-        conn->fd = fd;
         conn->state = CONN_STATE_CONNECTING;
+        if (tfo && rc == 0) {
+            /* With a cached cookie Linux defers the SYN until the first write.
+             * Generate ClientHello now, not after waiting for EPOLLOUT. Keep
+             * the dial and connect timer until SO_ERROR confirms completion. */
+            if (client_handshake_step(conn, ctx) < 0) {
+                discard_fast_open(ctx, conn);
+                retry_plain = true;
+                continue;
+            }
+            if (conn->state == CONN_STATE_CLOSING) {
+                return;
+            }
+        }
         connection_watch(ctx, conn, EPOLLIN | EPOLLOUT | EPOLLET);
         return;
     }

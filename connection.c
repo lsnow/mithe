@@ -168,9 +168,26 @@ void connection_relay(connection_t *conn, server_context_t *ctx, bool starting)
     }
 }
 
-/* Create listening socket */
-int create_listening_socket(const char *addr, uint16_t port, bool reuse_port)
+/* SYN data is not implied by successful setsockopt or connect. */
+void record_syn_data(server_context_t *ctx, int fd)
 {
+#ifdef TCPI_OPT_SYN_DATA
+    struct tcp_info info = {0};
+    socklen_t len = sizeof(info);
+    if (!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) && (info.tcpi_options & TCPI_OPT_SYN_DATA)) {
+        ctx->tfo_syn_data++;
+    }
+#else
+    (void)ctx;
+    (void)fd;
+#endif
+}
+
+int create_listening_socket(server_context_t *ctx)
+{
+    const config_t *cfg = ctx->config;
+    const char *addr = cfg->local_addr;
+    uint16_t port = cfg->local_port;
     struct sockaddr_storage local = {0};
     struct sockaddr_in *v4 = (struct sockaddr_in *)&local;
     struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&local;
@@ -194,7 +211,7 @@ int create_listening_socket(const char *addr, uint16_t port, bool reuse_port)
 
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    if (reuse_port) {
+    if (cfg->tcp.reuse_port) {
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
     }
 
@@ -203,6 +220,17 @@ int create_listening_socket(const char *addr, uint16_t port, bool reuse_port)
         return -1;
     }
 
+    /* Only the TLS listener is eligible, never the local SOCKS listener. */
+    if (cfg->run_type == RUN_SERVER && cfg->tcp.fast_open) {
+#ifdef TCP_FASTOPEN
+        int qlen = cfg->tcp.fast_open_qlen;
+        ctx->tfo_listener = setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &qlen, sizeof(qlen)) == 0;
+#endif
+        if (!ctx->tfo_listener) {
+            ctx->tfo_fallbacks++;
+            LOG_WARN("TCP Fast Open unavailable on TLS listener; using ordinary TCP");
+        }
+    }
     if (listen(fd, DEFAULT_BACKLOG) < 0) {
         close(fd);
         return -1;

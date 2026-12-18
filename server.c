@@ -8,7 +8,7 @@
 int server_init(server_context_t *ctx)
 {
     config_t *cfg = ctx->config;
-    ctx->listen_fd = create_listening_socket(cfg->local_addr, cfg->local_port, cfg->tcp.reuse_port);
+    ctx->listen_fd = create_listening_socket(ctx);
     if (ctx->listen_fd < 0) {
         LOG_ERROR("Failed to create listening socket: %s", strerror(errno));
         return -1;
@@ -125,6 +125,9 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
                 connection_close(conn, ctx);
             }
             return;
+        }
+        if (ctx->tfo_listener) {
+            record_syn_data(ctx, conn->fd);
         }
         ctx->tls_ok++;
         if (SSL_session_reused(conn->ssl)) {

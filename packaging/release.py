@@ -18,6 +18,7 @@ SOURCE = COMMON + [
     'tests/benchmark.py', 'tests/install.py', 'tests/interop.py', 'tests/loopback.py',
     'tests/mock_dns.c', 'tests/security.py', 'tests/reload.py', 'tests/resumption.py',
     'tests/preconnect.py', 'tests/control.py', 'tests/ctl.py', 'ctl.c',
+    'tests/mock_tfo.c', 'tests/tfo.py',
 ]
 
 

@@ -180,6 +180,8 @@ The following additional counters help distinguish failure stages:
 | `fallbacks` | Server requests sent to fallback, including ordinary non-Trojan traffic; not necessarily authentication failures. |
 | `dns_queries`, `dns_hits`, `dns_failed`, `dns_timeouts`, `dns_full` | Queued DNS lookups, cache hits, negative results, expired lookups and queue refusals. Numeric addresses bypass DNS. |
 | `connect_failed`, `connect_retries` | TCP dials that exhausted all candidates and extra candidate attempts. |
+| `tfo_attempts`, `tfo_listener` | Client Fast Open option attempts and whether the server listener accepted the option (0/1). |
+| `tfo_fallbacks`, `tfo_syn_data` | Explicit local fallbacks and completed TLS handshakes whose TCP socket reported acknowledged SYN data. |
 | `fd_pauses`, `udp_rejected` | Accept pauses due to descriptor exhaustion and UDP admission limit refusals. |
 | `reloads`, `reload_failed` | Successful and rejected reload attempts. |
 | `preconnect_ready`, `preconnect_pending` | Idle TLS sockets and speculative DNS/connect/handshake operations. |
@@ -276,7 +278,8 @@ can coalesce. The event loop reads the file and builds a fresh TLS context
 between event batches, so keep configuration and credentials on fast local
 storage. Invalid JSON, unusable TLS material, or changes to `run_type`,
 `local_addr`, `local_port`, `tcp.reuse_port` or `control_socket` leave the old
-generation active. Changing these listener settings requires a restart.
+generation active. Changing these listener settings requires a restart, as does
+changing server `tcp.fast_open` or its active `tcp.fast_open_qlen`.
 
 New inbound connections get the new passwords, credentials, upstream and
 socket/timeout settings. Existing connections (including pending handshakes
@@ -354,8 +357,49 @@ protocols; when both peers offer a match, server order wins. Server-side
 ports. `tcp.prefer_ipv4` prioritizes IPv4 results without dropping IPv6 retries.
 The upstream disabled `mysql` section is accepted; `enabled: true` is rejected.
 This is not full upstream feature parity: NAT/forward modes and MySQL are not
-implemented. `fast_open`, `fast_open_qlen`, `plain_http_response` and `dhparam`
-are parsed for compatibility but not applied.
+implemented. `plain_http_response` and `dhparam` are parsed for compatibility
+but not applied.
+
+### TCP Fast Open (Linux, optional)
+
+Merge these fields into `tcp` on the client and server to opt in:
+
+```json
+"tcp": {
+    "fast_open": true,
+    "fast_open_qlen": 20
+}
+```
+
+`fast_open` defaults to false. The client requests `TCP_FASTOPEN_CONNECT`
+(Linux 4.11+) only on outgoing TLS connections to its configured server,
+including preconnections. With a cached cookie, the first write triggers the
+SYN. Only the TLS ClientHello (possibly just its first segment) is eligible.
+No TLS 0-RTT data is sent. The Trojan header, authentication and any pipelined
+application data wait for successful TLS negotiation. SOCKS listeners and
+outgoing target connections do not opt in. Client changes apply on reload.
+
+The server sets `TCP_FASTOPEN` on its TLS listener. `fast_open_qlen` is the
+server's pending Fast Open queue length (default 20, positive when enabled).
+If the option is unavailable, normal TCP remains usable. A failed deferred
+connect may retry the same address once without Fast Open. Certificate checks
+are not bypassed and application data is never replayed.
+
+Check `sysctl net.ipv4.tcp_fastopen` on each host (client bit 1, server bit 2).
+The program never changes sysctls. The first connection, a missing cookie or
+network policy may cause a normal handshake even when the socket option was
+accepted. Kernel-internal fallback is not counted by `tfo_fallbacks`. Check
+`trojan-ctl stats` for `tfo_syn_data` (requires `TCP_INFO` with `TCPI_OPT_SYN_DATA`);
+option acceptance alone does not indicate a latency saving.
+
+`make test` checks the first TLS flight and exercises fallback with a separate
+test-only binary. On a Linux host with both client and server TFO enabled,
+require actual SYN data in the loopback tests with:
+
+```bash
+make trojan build/make-release/test-tfo
+python3 -B tests/tfo.py ./trojan build/make-release/test-tfo --require-syn-data
+```
 
 ### Single-use TLS preconnections (client only)
 

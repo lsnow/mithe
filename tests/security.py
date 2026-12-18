@@ -76,6 +76,8 @@ def config_checks(directory, cert, key):
     validate(example, True)
     Path(key).chmod(0o600)
     validate({**example, 'preconnect_size': 1})
+    validate({**example, 'tcp': dict(fast_open=True, fast_open_qlen=0)})
+    validate({**example, 'tcp': dict(fast_open=True, fast_open_qlen=7)}, True)
     validate({**example, 'mysql': {'enabled': True}})
     validate({**example, 'ssl': {**example['ssl'], 'alpn_port_override': {'h2': 65536}}})
     validate({**example, 'ssl': {**example['ssl'], 'alpn': ['x' * 256]}})
