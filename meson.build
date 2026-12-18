@@ -57,11 +57,13 @@ python = find_program('python3', required : get_option('web'))
 if get_option('web')
     assets = custom_target('web_assets', input : ['web/index.html', 'web/style.css', 'web/app.js'],
         output : 'web_assets.h', command : [python, files('web/embed.py'), '@OUTPUT@', '@INPUT@'])
-    web_exe = executable('trojan-web', 'web.c', 'control_client.c', assets,
+    web_exe = executable('trojan-web', 'web.c', 'web_auth.c', 'control_client.c', assets,
         pie : true, c_args : c_args, link_args : link_args,
-        dependencies : [dependency('libmicrohttpd', version : '>=0.9.71'), dependency('libcrypto')],
+        dependencies : [dependency('libmicrohttpd', version : '>=0.9.71'), dependency('libcrypto'), threads_dep],
         install : true)
     test('Local WebUI', python, args : ['-B', files('tests/web.py')[0], trojan_exe, web_exe])
+    test('WebUI one-time login and managed launch', python,
+        args : ['-B', files('tests/web_login.py')[0], trojan_exe, web_exe])
 endif
 if python.found() and find_program('openssl', required : false).found()
     test('Config, TLS and resource limits', python,

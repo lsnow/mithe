@@ -226,6 +226,7 @@ typedef struct {
     connection_t *retired;
     struct resolver *resolver;
     struct control *control;
+    pid_t web_pid;
     int64_t started_ms;
     connection_t *listener;
     int64_t accept_resume_ms;
@@ -338,6 +339,9 @@ void control_reload_done(server_context_t *ctx, int result);
 
 int epoll_loop_init(server_context_t *ctx);
 int epoll_loop_run(server_context_t *ctx);
+int web_child_start(server_context_t *ctx, const char *port, bool no_browser, bool reload);
+void web_child_check(server_context_t *ctx);
+void web_child_stop(server_context_t *ctx);
 void epoll_loop_cleanup(server_context_t *ctx);
 
 int64_t monotonic_ms(void);

@@ -12,29 +12,36 @@
 <main class="wrap">
   <section id="login">
     <small>LOCAL / 01</small><h1>连接管理接口</h1>
-    <p>输入启动 trojan-web 时指定的令牌，不是代理密码。令牌仅在当前页面内存中使用。</p>
+    <p>使用启动终端提供的一次性链接自动登录。刷新或断开后，请按终端提示生成新链接。</p>
+    <p>仅在使用 -k 启动时输入文件中的访问令牌，不要输入代理密码。</p>
     <label for="token">访问令牌</label>
     <input id="token" type="password" autocomplete="off" maxlength="64" placeholder="64 位十六进制字符">
     <button id="connect">连接</button>
     <noscript>请启用 JavaScript。</noscript>
   </section>
   <div id="dashboard" hidden>
-    <div class="bar"><div><h1 id="title">运行概览</h1><p id="meta"></p></div>
+    <div class="bar"><div class="heading"><h1 id="title">运行概览</h1><p id="meta"></p></div>
       <nav><button id="refresh">刷新</button> <button id="reload" hidden>重载配置</button> <button id="logout">断开</button></nav>
     </div>
     <p id="result" role="status"></p>
-    <div class="grid" id="summary"></div>
-    <section><div class="bar"><h2>TCP 实时速率</h2><span id="rates"></span></div>
-      <svg viewBox="0 0 800 108" preserveAspectRatio="none" role="img" aria-label="最近 30 次采样的上传与下载速率">
-        <polyline id="up"></polyline><polyline id="down"></polyline>
-      </svg><small>最近 30 次采样 · 每 2 秒刷新</small>
-    </section>
+    <div class="overview">
+      <div class="grid" id="summary"></div>
+      <section class="traffic">
+        <div class="bar">
+          <div class="heading"><h2>TCP 实时速率</h2><small>近 30 次 · 每 2 秒刷新</small></div>
+          <span id="rates"></span>
+        </div>
+        <svg viewBox="0 0 800 108" preserveAspectRatio="none" role="img" aria-label="最近 30 次采样的上传与下载速率">
+          <polyline id="up"></polyline><polyline id="down"></polyline>
+        </svg>
+      </section>
+    </div>
     <div id="groups" class="grid"></div>
     <section id="security" hidden>
-      <h2>TLS 安全状态</h2>
-      <p id="policy"></p>
-      <small>协商结果按成功握手累计，含恢复会话和预连接。重载不会清零。</small>
+      <div class="bar"><h2>TLS 安全状态</h2><p id="policy"></p></div>
       <div id="negotiated" class="grid"></div>
+      <div id="suites" hidden><h3>已协商密码套件</h3><dl></dl></div>
+      <small>按成功握手累计，含恢复会话和预连接。重载不会清零。</small>
     </section>
     <details><summary>全部统计指标</summary><dl id="raw"></dl></details>
   </div>

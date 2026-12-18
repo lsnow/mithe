@@ -73,6 +73,8 @@ with tempfile.TemporaryDirectory() as directory:
         assert result.returncode == 1 and TOKEN.encode() not in result.stderr
     key.write_text(TOKEN + '\n')
     with running(path, key, False) as (request, post):
+        request('/api/login', 401, 'POST', post)
+        request('/api/logout', 200, 'POST', post)
         request('/api/stats', 502)
         request('/api/reload', 403, 'POST', post)
         for asset in ['/app.js', '/style.css']:

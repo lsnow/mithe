@@ -365,6 +365,9 @@ int epoll_loop_run(server_context_t *ctx)
         }
         int64_t now = monotonic_ms();
         if (now >= sweep) {
+            if (ctx->web_pid > 0) {
+                web_child_check(ctx);
+            }
             if (ctx->control) {
                 control_tick(ctx, now);
             }

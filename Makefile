@@ -41,11 +41,12 @@ $(OBJDIR)/web_assets.h: web/embed.py web/index.html web/style.css web/app.js
 
 $(OBJDIR)/web.o: $(OBJDIR)/web_assets.h
 $(OBJDIR)/web.o: private CPPFLAGS += -I$(OBJDIR) $(shell pkg-config --cflags libmicrohttpd libcrypto)
-$(OBJDIR)/trojan-web: $(OBJDIR)/web.o $(OBJDIR)/control_client.o
-	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $^ -o $@ $(shell pkg-config --libs libmicrohttpd libcrypto)
+$(OBJDIR)/trojan-web: $(OBJDIR)/web.o $(OBJDIR)/web_auth.o $(OBJDIR)/control_client.o
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $^ -o $@ $(shell pkg-config --libs libmicrohttpd libcrypto) -pthread
 
 test-web: $(TARGET) trojan-web
 	python3 -B tests/web.py ./$(TARGET) ./trojan-web
+	python3 -B tests/web_login.py ./$(TARGET) ./trojan-web
 
 $(OBJDIR)/trojan: $(OBJS) sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
@@ -54,7 +55,7 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HARDEN_CFLAGS) -c $< -o $@
 
--include $(OBJS:.o=.d) $(OBJDIR)/ctl.d $(OBJDIR)/control_client.d $(OBJDIR)/web.d
+-include $(OBJS:.o=.d) $(OBJDIR)/ctl.d $(OBJDIR)/control_client.d $(OBJDIR)/web.d $(OBJDIR)/web_auth.d
 
 $(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=getaddrinfo $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)

@@ -235,12 +235,13 @@ and preconnections count once at handshake completion, not on assignment. It
 polls every two seconds. No proxy configuration, passwords or private keys
 are read by the HTTP process. The core and CLI do not link libmicrohttpd.
 
-Enable `control_socket` as described below first. Build the optional program
-with Python 3, pkg-config, libmicrohttpd >= 0.9.71 and OpenSSL development files.
+Build the optional program with Python 3, pkg-config, libmicrohttpd >= 0.9.71
+and OpenSSL development files. Desktop launch uses `xdg-open`.
 HTML, CSS and JavaScript are embedded; no external assets or Node.js needed.
 
 ```bash
-make trojan-web                 # build only the dashboard
+make WITH_WEB=1                 # build the core, CLI and dashboard together
+make trojan-web                 # or build only the dashboard
 make test-web                   # run local API integration tests
 # Or include it in all build/test/install/uninstall targets: make WITH_WEB=1 ...
 # Meson alternative:
@@ -249,8 +250,57 @@ meson compile -C build-web
 meson test -C build-web
 ```
 
-Run as the socket owner, with a separate private token, in a trusted local
-session. Example using a temporary owner-only file:
+#### Quick start: one-time login
+
+```bash
+./trojan -c client.json --web
+# Or print a private one-time URL instead of opening a browser:
+./trojan -c client.json --web --no-browser --web-port 8081
+```
+
+Run one command, not both. `--web` works with server configurations too. It
+launches the `trojan-web` executable next to `trojan`, never via PATH. If
+`control_socket` is empty, it creates a private temporary directory and socket
+for this run only. The socket survives a successful reload and is removed at
+normal exit. The JSON file is not edited. Startup fails if the requested UI
+cannot start, e.g. the executable is missing or the HTTP port is in use. Once
+started, stopping the UI leaves the core running. Stopping the core also stops
+its UI. `-t` never launches the UI. Both programs accept `--allow-reload`;
+without it, management is read-only.
+
+For a running core with `control_socket` enabled, launch separately:
+
+```bash
+./trojan-web
+# Or select an instance and port explicitly:
+./trojan-web -s /run/trojan-c-server/control.sock -p 8081 --no-browser
+```
+
+Without `-s` or `-k`, the UI looks for a private socket owned by the current
+user at `$XDG_RUNTIME_DIR/trojan-c/control.sock`, `~/.config/trojan/control.sock`,
+`/run/trojan-c-client/control.sock` and `/run/trojan-c-server/control.sock`.
+If none or multiple match, use `-s` explicitly. No directory scan is performed.
+
+The default login link contains a random 256-bit ticket, valid once for 60
+seconds. On a non-root desktop, `xdg-open` receives only the path to a private
+redirect file, not the ticket. The file is removed on use, replacement, timeout
+or normal exit. Without a desktop or opener the link is printed only to an
+interactive terminal. `--no-browser` explicitly prints it to stdout even when
+redirected: **do not log or share it**. If opening fails, use `--no-browser`.
+
+The page clears the URL fragment, then exchanges the ticket via same-origin
+`POST /api/login` for a separate in-memory Bearer token. No cookies or browser
+storage are used. The link itself cannot call management endpoints. For a new
+link after refresh, logout or expiry, run the `kill -USR1 <web-pid>` command
+printed at startup (use the **WebUI** PID, not the core PID). Issuing a link
+replaces any pending link. Redeeming it replaces the previous session. Explicit
+disconnect sends `POST /api/logout` to revoke the temporary token; closing the
+tab only clears local state. Restarting the UI invalidates all temporary tokens.
+
+#### Manual login: persistent file token
+
+`-k` disables browser launch and one-time login, retaining the original default
+socket `/run/trojan-c-client/control.sock`. Example using a private file:
 
 ```bash
 key=$(mktemp)
@@ -270,7 +320,7 @@ stopping the listener. This is local HTTP, not HTTPS: do not expose it through
 port forwarding or a reverse proxy. The token authorizes all enabled operations;
 read-only mode is an HTTP policy, not an OS sandbox for the socket owner.
 
-Only `GET /api/status` and `GET /api/stats` are enabled by default. Start with
+The default management commands are `GET /api/status` and `GET /api/stats`. Start with
 `--allow-reload` to also show a confirmation button for `POST /api/reload`.
 All three require a Bearer token. Reload requires an exact matching Origin,
 accepts no body and is never automatically retried. HTTP 200 carries the v1
@@ -281,7 +331,7 @@ Standard binary archives omit the WebUI; the source archive includes it.
 ### Local management socket (Linux, optional)
 
 Set the top-level `control_socket` in a client or server configuration. The
-empty string or an omitted key disables it. For `trojan-c@client.service`:
+empty string or an omitted key disables it unless `--web` is used. For `trojan-c@client.service`:
 
 ```json
 "control_socket": "/run/trojan-c-client/control.sock"

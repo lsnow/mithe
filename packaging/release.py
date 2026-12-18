@@ -19,7 +19,8 @@ SOURCE = COMMON + [
     'tests/mock_dns.c', 'tests/security.py', 'tests/tls_policy.py', 'tests/reload.py', 'tests/resumption.py',
     'tests/preconnect.py', 'tests/control.py', 'tests/ctl.py', 'ctl.c',
     'tests/mock_tfo.c', 'tests/tfo.py', 'control_client.c', 'control_client.h',
-    'web.c', 'web/embed.py', 'web/index.html', 'web/style.css', 'web/app.js', 'tests/web.py',
+    'web.c', 'web_auth.c', 'web_auth.h', 'web/embed.py', 'web/index.html', 'web/style.css',
+    'web/app.js', 'tests/web.py', 'tests/web_login.py',
 ]
 
 

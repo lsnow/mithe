@@ -35,12 +35,20 @@ function plot(s, pid) {
     el('rates').append(node('span', (i ? '↓ ' : '↑ ') + (samples.length ? bytes(samples.at(-1)[i])+'/s' : '—')));
   });
 }
+function metrics(list, entries, s) {
+  list.replaceChildren();
+  for (const [key,label] of entries) {
+    const pair = node('div','');
+    pair.append(node('dt',label), node('dd',s[key] ?? '—'));
+    list.append(pair);
+  }
+}
 function cards(id, sections, s) {
   el(id).replaceChildren();
   for (const [name,fields] of sections) {
     const card = node('section',''), list = node('dl','');
-    for (const [key,label] of Object.entries(fields)) list.append(node('dt',label), node('dd',s[key] ?? '—'));
-    card.append(node('h2',name),list);
+    metrics(list,Object.entries(fields),s);
+    card.append(node(id === 'negotiated' ? 'h3' : 'h2',name),list);
     el(id).append(card);
   }
 }
@@ -53,7 +61,7 @@ function security(mode, s) {
   const policy = el('policy');
   policy.classList.toggle('warn', client ? !verified : remaining <= 14*86400);
   if (client) {
-    policy.textContent = `当前配置：证书链验证${s.verify_chain_enabled ? '开启' : '关闭'} · 主机名验证${s.verify_name_enabled ? '开启' : '关闭'} · 证书剩余不足或等于 14 天的完整握手 ${s.peer_expiring} 次`;
+    policy.textContent = `证书链验证${s.verify_chain_enabled ? '开启' : '关闭'} · 主机名验证${s.verify_name_enabled ? '开启' : '关闭'} · 证书剩余 ≤ 14 天的完整握手 ${s.peer_expiring} 次`;
   } else {
     policy.textContent = remaining ? `当前服务端证书剩余 ${Math.floor(remaining/86400)} 天 ${Math.floor(remaining/3600)%24} 小时` : '当前服务端证书已过期或有效期不可用';
   }
@@ -72,7 +80,8 @@ function security(mode, s) {
     suite_cca9:'ECDHE-ECDSA-CHACHA20-POLY1305', suite_ccaa:'DHE-RSA-CHACHA20-POLY1305', suite_other:'其他'
   };
   const used = Object.entries(suites).filter(([key]) => s[key] > 0);
-  if (used.length) sections.push(['已协商密码套件', Object.fromEntries(used)]);
+  el('suites').hidden = !used.length;
+  metrics(el('suites').querySelector('dl'), used, s);
   if (client) sections.push(['证书验证失败', {verify_expired:'已过期', verify_future:'尚未生效', verify_name:'名称或 IP 不匹配', verify_other:'其他'}]);
   cards('negotiated',sections,s);
 }
@@ -90,8 +99,7 @@ function render(status, s, writable) {
   }
   cards('groups',groups,s);
   security(status.mode,s);
-  el('raw').replaceChildren();
-  for (const [key,n] of Object.entries(s)) el('raw').append(node('dt',key),node('dd',n));
+  metrics(el('raw'), Object.keys(s).map(key => [key,key]), s);
   plot(s,status.pid);
   el('login').hidden = true;
   el('dashboard').hidden = false;
@@ -120,6 +128,7 @@ function disconnect() {
   el('result').textContent = el('error').textContent = '';
   el('dashboard').hidden = true;
   for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates']) el(id).replaceChildren();
+  el('suites').querySelector('dl').replaceChildren();
   for (const id of ['up','down']) el(id).removeAttribute('points');
   el('login').hidden = false;
   setBusy(false);
@@ -149,7 +158,8 @@ async function update(reload = false) {
   } catch (err) {
     if (current !== generation) return;
     if (reload) el('result').textContent = '重载结果未知，请检查日志。不会自动重试。';
-    if (el('dashboard').hidden || err.name === 'NotAllowedError') disconnect();
+    if (err.name === 'NotAllowedError') disconnect();
+    else if (el('dashboard').hidden) el('state').textContent = '等待代理 · 自动重试';
     else el('state').textContent = '连接异常 · 数据已过期';
     el('error').textContent = err.message;
   } finally {
@@ -157,6 +167,33 @@ async function update(reload = false) {
       setBusy(false);
       timer = setTimeout(() => update(),2000);
     }
+  }
+}
+async function login() {
+  if (!location.hash) return;
+  const ticket = location.hash.slice(1);
+  history.replaceState(null, '', '/');
+  if (!/^login=[0-9a-f]{64}$/.test(ticket)) return;
+  disconnect();
+  const current = generation;
+  setBusy(true);
+  el('state').textContent = '正在自动登录…';
+  try {
+    const response = await fetch('/api/login', {
+      method:'POST', headers:{Authorization:'Bearer '+ticket.slice(6)},
+      credentials:'omit', redirect:'error', signal:AbortSignal.timeout(8000)
+    });
+    if (!response.ok) throw new Error();
+    const reply = await response.json();
+    if (!/^[0-9a-f]{64}$/.test(reply.token)) throw new Error();
+    if (current !== generation) return;
+    token = reply.token;
+    setBusy(false);
+    update();
+  } catch {
+    if (current !== generation) return;
+    disconnect();
+    el('error').textContent = '登录链接无效、已过期或已使用。请在启动终端按提示生成新链接。';
   }
 }
 el('connect').onclick = () => {
@@ -171,6 +208,12 @@ el('connect').onclick = () => {
 };
 el('token').onkeydown = e => { if (e.key === 'Enter') el('connect').click(); };
 el('refresh').onclick = () => update();
-el('logout').onclick = disconnect;
+el('logout').onclick = () => {
+  fetch('/api/logout', {method:'POST', headers:{Authorization:'Bearer '+token},
+    credentials:'omit', redirect:'error', keepalive:true}).catch(() => {});
+  disconnect();
+};
 el('reload').onclick = () => { if (confirm('确认让当前代理重新加载磁盘上的配置和 TLS 凭据？')) update(true); };
 window.addEventListener('pagehide',disconnect);
+window.addEventListener('hashchange',login);
+login();

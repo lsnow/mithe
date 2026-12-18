@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <getopt.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -9,6 +10,7 @@
 #include "trojan.h"
 
 static server_context_t server_ctx;
+static char *web_directory;
 
 static void signal_handler(int sig)
 {
@@ -54,6 +56,9 @@ int config_reload(server_context_t *ctx)
 {
     config_t *old = ctx->config;
     config_t *next = load_generation(ctx->config_path);
+    if (next && web_directory && !next->control_socket[0]) {
+        strcpy(next->control_socket, old->control_socket);
+    }
     if (!next || next->run_type != old->run_type || next->local_port != old->local_port ||
         strcmp(next->local_addr, old->local_addr) || next->tcp.reuse_port != old->tcp.reuse_port ||
         strcmp(next->control_socket, old->control_socket) ||
@@ -78,7 +83,10 @@ int config_reload(server_context_t *ctx)
 
 void print_usage(const char *prog)
 {
-    fprintf(stderr, "Usage: %s [-htv] [-c CONFIG]\n", prog);
+    fprintf(stderr, "Usage: %s [-htv] [-c CONFIG] [--web [--web-port PORT] [--no-browser] [--allow-reload]]\n", prog);
+    fprintf(stderr, "  --web      Launch sibling trojan-web on loopback (default port 8080)\n");
+    fprintf(stderr, "  --no-browser    Print a one-time login URL to stdout instead of opening it\n");
+    fprintf(stderr, "  --allow-reload  Allow confirmed WebUI reloads (default: read-only)\n");
     fprintf(stderr, "  -c CONFIG  Specify config file (default: config.json)\n");
     fprintf(stderr, "  -h         Show this help\n");
     fprintf(stderr, "  -t         Test config file\n");
@@ -90,9 +98,22 @@ int main(int argc, char *argv[])
     const char *config_file = "config.json";
     int test_config = 0;
     int opt;
-
-    while ((opt = getopt(argc, argv, "c:htv")) != -1) {
+    bool web = false, no_browser = false, allow_reload = false;
+    const char *port = NULL;
+    char temp[] = "/tmp/trojan-web-XXXXXX";
+    enum { WEB = 1000, WEB_PORT, NO_BROWSER, ALLOW_RELOAD };
+    static const struct option opts[] = {
+        {"help", no_argument, NULL, 'h'}, {"version", no_argument, NULL, 'v'},
+        {"web", no_argument, NULL, WEB}, {"web-port", required_argument, NULL, WEB_PORT},
+        {"no-browser", no_argument, NULL, NO_BROWSER}, {"allow-reload", no_argument, NULL, ALLOW_RELOAD},
+        {0}
+    };
+    while ((opt = getopt_long(argc, argv, "c:htv", opts, NULL)) != -1) {
         switch (opt) {
+            case WEB: web = true; break;
+            case WEB_PORT: port = optarg; break;
+            case NO_BROWSER: no_browser = true; break;
+            case ALLOW_RELOAD: allow_reload = true; break;
             case 'c':
                 config_file = optarg;
                 break;
@@ -109,6 +130,13 @@ int main(int argc, char *argv[])
                 print_usage(argv[0]);
                 return 1;
         }
+    }
+
+    long web_port = port ? strtol(port, NULL, 10) : 8080;
+    if (optind != argc || (!web && (port || no_browser || allow_reload)) ||
+        (port && port[strspn(port, "0123456789")]) || web_port < 1 || web_port > 65535) {
+        print_usage(argv[0]);
+        return 1;
     }
 
     /* Apply before loading secrets and before spawning resolver threads. */
@@ -134,6 +162,18 @@ int main(int argc, char *argv[])
         status = 0;
         goto cleanup;
     }
+    if (web) {
+        signal(SIGCHLD, SIG_DFL);
+        if (!server_ctx.config->control_socket[0]) {
+            web_directory = mkdtemp(temp);
+            if (!web_directory) {
+                perror("Cannot create private WebUI directory");
+                goto cleanup;
+            }
+            snprintf(server_ctx.config->control_socket, sizeof(server_ctx.config->control_socket),
+                     "%s/control.sock", web_directory);
+        }
+    }
     signal(SIGPIPE, SIG_IGN);
     signal(SIGUSR1, signal_handler);
     signal(SIGHUP, signal_handler);
@@ -154,6 +194,9 @@ int main(int argc, char *argv[])
         ret = server_init(&server_ctx);
     }
 
+    if (ret == 0 && web) {
+        ret = web_child_start(&server_ctx, port ? port : "8080", no_browser, allow_reload);
+    }
     if (ret < 0) {
         LOG_FATAL("Failed to initialize");
     } else {
@@ -161,8 +204,12 @@ int main(int argc, char *argv[])
         status = epoll_loop_run(&server_ctx) == 0 ? 0 : 1;
         LOG_INFO("Shutting down...");
     }
+    web_child_stop(&server_ctx);
     epoll_loop_cleanup(&server_ctx);
 cleanup:
+    if (web_directory && rmdir(web_directory) < 0) {
+        perror("Cannot remove private WebUI directory");
+    }
     config_release(server_ctx.config);
     return status;
 }
