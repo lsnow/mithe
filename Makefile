@@ -1,5 +1,6 @@
 CC = gcc
-CPPFLAGS += -D_GNU_SOURCE
+VERSION := $(strip $(file <VERSION))
+CPPFLAGS += -D_GNU_SOURCE -DTROJAN_VERSION='"$(VERSION)"'
 CFLAGS += -Wall -Wextra -std=c99 -MMD -MP
 LDLIBS += -lssl -lcrypto -lpthread
 MODE ?= release
@@ -27,7 +28,7 @@ $(TARGET): $(OBJDIR)/trojan FORCE
 $(OBJDIR)/trojan: $(OBJS) sources.txt
 	$(CC) $(LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
 
-$(OBJDIR)/%.o: %.c Makefile
+$(OBJDIR)/%.o: %.c Makefile VERSION
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
@@ -50,6 +51,7 @@ clean:
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 EXAMPLESDIR = $(PREFIX)/share/trojan/examples
+LICENSEDIR = $(PREFIX)/share/licenses/trojan-c
 UNITDIR = $(PREFIX)/lib/systemd/system
 SYSUSERSDIR = $(PREFIX)/lib/sysusers.d
 WITH_SYSTEMD ?= 0
@@ -57,6 +59,7 @@ WITH_SYSTEMD ?= 0
 install: $(TARGET)
 	install -Dm755 $(TARGET) "$(DESTDIR)$(BINDIR)/$(TARGET)"
 	install -Dm644 client.json.example server.json.example -t "$(DESTDIR)$(EXAMPLESDIR)"
+	install -Dm644 LICENSE THIRD_PARTY_NOTICES -t "$(DESTDIR)$(LICENSEDIR)"
 ifeq ($(WITH_SYSTEMD),1)
 	awk -v bindir='$(BINDIR)' '{gsub(/@BINDIR@/, bindir); print}' packaging/trojan-c@.service.in > $(OBJDIR)/trojan-c@.service
 	install -Dm644 $(OBJDIR)/trojan-c@.service "$(DESTDIR)$(UNITDIR)/trojan-c@.service"
@@ -65,11 +68,15 @@ endif
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)"
+	rm -f "$(DESTDIR)$(LICENSEDIR)/LICENSE" "$(DESTDIR)$(LICENSEDIR)/THIRD_PARTY_NOTICES"
 	rm -f "$(DESTDIR)$(EXAMPLESDIR)/client.json.example" "$(DESTDIR)$(EXAMPLESDIR)/server.json.example"
 ifeq ($(WITH_SYSTEMD),1)
 	rm -f "$(DESTDIR)$(UNITDIR)/trojan-c@.service" "$(DESTDIR)$(SYSUSERSDIR)/trojan-c.conf"
 endif
 
-.PHONY: test-install
+.PHONY: release test-install
+release:
+	python3 -B packaging/release.py $(RELEASE_ARGS)
+
 test-install:
 	python3 tests/install.py

@@ -1,6 +1,7 @@
 project('trojan', 'c',
-    version : '1.0.0',
-    license : 'GPL-3.0',
+    version : files('VERSION'),
+    meson_version : '>=0.60.0',
+    license : 'GPL-3.0-only',
     default_options : [
         'c_std=c99',
         'warning_level=2',
@@ -11,7 +12,8 @@ project('trojan', 'c',
 
 # Compiler flags
 c_args = [
-    '-D_GNU_SOURCE'
+    '-D_GNU_SOURCE',
+    '-DTROJAN_VERSION="' + meson.project_version() + '"'
 ]
 
 # Dependencies
@@ -50,6 +52,9 @@ if python.found() and find_program('openssl', required : false).found()
         build_by_default : false)
     test('DNS retry, cache and timeout', python, args : [loopback, dns_test, '--dns'])
 endif
+
+install_data('LICENSE', 'THIRD_PARTY_NOTICES',
+    install_dir : get_option('datadir') / 'licenses' / 'trojan-c')
 
 # Install configuration examples
 install_data('client.json.example',

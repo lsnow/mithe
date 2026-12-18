@@ -40,6 +40,33 @@ make
 sudo make install
 ```
 
+### Local release archives
+
+`VERSION` is the single version source for Make, Meson and `trojan -v`.
+Use a clean checkout with reviewed example files: the release script takes
+its inputs from the working tree, not from the latest Git commit. It needs
+Python 3.12+, GNU Make, `sha256sum`, and the loopback test dependencies below.
+
+```bash
+make release
+# Alternatively, on x86_64 with 32-bit GCC, libc, OpenSSL and kernel support:
+make release RELEASE_ARGS='--also-i686'
+cd "dist/$(cat VERSION)" && sha256sum -c SHA256SUMS
+```
+
+The release script packs an explicit list of source files (excluding local
+configuration, experimental pool sources and build outputs), unpacks it,
+then builds and runs the Make test suite for each requested target. It checks
+version and sample configuration from each unpacked binary archive. Existing
+output directories are not overwritten; pass `--output /new/path` in
+`RELEASE_ARGS` to choose another parent. `SOURCE_DATE_EPOCH` controls archive
+timestamps (default 0). Checksums detect corruption, not publisher identity.
+
+Distribute the matching `-src.tar.gz` alongside the binary archives. The
+binaries require compatible system libc and OpenSSL libraries; architecture
+alone does not guarantee compatibility with another Linux distribution.
+The service templates and installation rules are in the source archive.
+
 ### Packaging and systemd (optional)
 
 Both build systems install `bin/trojan` and `share/trojan/examples/` under the
@@ -145,7 +172,7 @@ not confirmed delivery. Counters accumulate per process until restart.
 - GCC or compatible C compiler
 - OpenSSL (>= 1.1.0)
 - Linux with epoll support
-- Meson and Ninja (for meson build)
+- Meson 0.60+ and Ninja (for Meson builds)
 
 ## Configuration
 
@@ -362,7 +389,8 @@ This implementation follows the [Trojan Protocol](https://trojan-gfw.github.io/t
 
 ## License
 
-GPL v3 - See LICENSE file for details.
+GNU GPL v3 (see `LICENSE`). See `THIRD_PARTY_NOTICES` for the bundled JSON
+parser and its license terms. Both files install under `share/licenses/trojan-c/`.
 
 ## Credits
 

@@ -2,7 +2,6 @@
 #include "udp.h"
 #include <stdlib.h>
 #include <stddef.h>
-#include <fcntl.h>
 #include <openssl/err.h>
 #include <unistd.h>
 #include <errno.h>
@@ -48,15 +47,6 @@ void connection_free(connection_t *conn)
     }
 
     free(conn);
-}
-
-int connection_set_nonblocking(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) {
-        return -1;
-    }
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
 void connection_close(connection_t *conn, server_context_t *ctx)

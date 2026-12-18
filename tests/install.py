@@ -19,7 +19,11 @@ def check(root, prefix, systemd):
     unit = base / 'lib/systemd/system/trojan-c@.service'
     users = base / 'lib/sysusers.d/trojan-c.conf'
     assert binary.is_file() and os.access(binary, os.X_OK)
-    run(binary, '-v')
+    version = (ROOT / 'VERSION').read_text().strip()
+    assert subprocess.check_output([binary, '-v'], text=True).strip() == f'trojan {version}'
+    notices = {base / 'share/licenses/trojan-c' / name for name in ['LICENSE', 'THIRD_PARTY_NOTICES']}
+    for path in notices:
+        assert path.read_bytes() == (ROOT / path.name).read_bytes()
     run(binary, '-t', '-c', examples / 'client.json.example')
     for mode in ['client', 'server']:
         path = f'{mode}.json.example'
@@ -33,7 +37,7 @@ def check(root, prefix, systemd):
                 '--recursive-errors=no', 'verify', 'trojan-c@client.service', 'trojan-c@server.service')
         if shutil.which('systemd-sysusers'):
             run('systemd-sysusers', f'--root={root}', '--dry-run')
-    return {binary, examples / 'client.json.example', examples / 'server.json.example', unit, users}
+    return {binary, examples / 'client.json.example', examples / 'server.json.example', unit, users} | notices
 
 
 def exercise(tmp, builder, systemd):

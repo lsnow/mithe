@@ -1,4 +1,6 @@
 build/
 builddir
+/dist/
+__pycache__/
 *.o
 trojan

@@ -9,7 +9,6 @@
 #include <openssl/ssl.h>
 #include <sys/socket.h>
 
-#define TROJAN_VERSION "1.0.0"
 #define MAX_BUFFER_SIZE 16384
 #define MAX_EVENTS 1024
 #define DEFAULT_BACKLOG 128
@@ -178,8 +177,6 @@ typedef struct connection {
     bool read_eof;
     bool write_closed;
     SSL *ssl;
-    BIO *rbio;
-    BIO *wbio;
     
     struct udp_session *udp;
     struct connection *peer;
@@ -288,7 +285,6 @@ void connection_start_timer(server_context_t *ctx, connection_t *conn);
 /* Connection functions */
 connection_t *connection_new(int fd, conn_type_t type);
 void connection_free(connection_t *conn);
-int connection_set_nonblocking(int fd);
 void connection_close(connection_t *conn, server_context_t *ctx);
 int create_listening_socket(const char *addr, uint16_t port, bool reuse_port);
 
