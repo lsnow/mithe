@@ -57,6 +57,7 @@ static void print_stats(const server_context_t *ctx, int64_t uptime_ms)
             " udp_in=%" PRIu64 " udp_out=%" PRIu64
             " uptime_s=%" PRId64 " peak=%d limit=%d udp_limit=%d"
             " tls_ok=%" PRIu64 " tls_failed=%" PRIu64 " verify_failed=%" PRIu64
+            " tls_offered=%" PRIu64 " tls_resumed=%" PRIu64 " tls_full=%" PRIu64
             " fallbacks=%" PRIu64 " dns_queries=%" PRIu64 " dns_hits=%" PRIu64
             " dns_failed=%" PRIu64 " dns_timeouts=%" PRIu64 " dns_full=%" PRIu64
             " connect_failed=%" PRIu64 " connect_retries=%" PRIu64
@@ -66,7 +67,8 @@ static void print_stats(const server_context_t *ctx, int64_t uptime_ms)
             ctx->timeouts, ctx->sweeps, ctx->upstream_bytes, ctx->downstream_bytes,
             ctx->udp_frames_in, ctx->udp_frames_out, uptime_ms / 1000,
             ctx->peak_connections, ctx->config->max_connections, ctx->config->max_udp_sessions,
-            ctx->tls_ok, ctx->tls_failed, ctx->verify_failed, ctx->fallbacks,
+            ctx->tls_ok, ctx->tls_failed, ctx->verify_failed,
+            ctx->tls_offered, ctx->tls_resumed, ctx->tls_ok - ctx->tls_resumed, ctx->fallbacks,
             ctx->dns_queries, ctx->dns_hits, ctx->dns_failed, ctx->dns_timeouts, ctx->dns_full,
             ctx->connect_failed, ctx->connect_retries, ctx->fd_pauses, ctx->udp_rejected,
             ctx->reloads, ctx->reload_failed);

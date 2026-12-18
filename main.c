@@ -26,6 +26,7 @@ static void signal_handler(int sig)
 void config_release(config_t *cfg)
 {
     if (cfg && --cfg->refs == 0) {
+        tls_retire_cache(cfg);
         SSL_CTX_free(cfg->tls);
         OPENSSL_clear_free(cfg, sizeof(*cfg));
     }
@@ -65,6 +66,7 @@ int config_reload(server_context_t *ctx)
     ctx->ssl_ctx = next->tls;
     log_init(next->log_level);
     resolver_flush(ctx);
+    tls_retire_cache(old);
     config_release(old);
     ctx->reloads++;
     fprintf(stderr, "reload successful\n");

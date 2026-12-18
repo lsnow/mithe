@@ -175,6 +175,7 @@ The following additional counters help distinguish failure stages:
 |---|---|
 | `uptime_s`, `peak`, `limit`, `udp_limit` | Monotonic uptime, peak inbound connections and current admission limits. |
 | `tls_ok`, `tls_failed`, `verify_failed` | Completed TLS handshakes, TLS setup/handshake errors and the certificate verification subset. |
+| `tls_offered`, `tls_resumed`, `tls_full` | Client attempts with a cached session (zero on servers), successful resumptions and successful full handshakes. |
 | `fallbacks` | Server requests sent to fallback, including ordinary non-Trojan traffic; not necessarily authentication failures. |
 | `dns_queries`, `dns_hits`, `dns_failed`, `dns_timeouts`, `dns_full` | Queued DNS lookups, cache hits, negative results, expired lookups and queue refusals. Numeric addresses bypass DNS. |
 | `connect_failed`, `connect_retries` | TCP dials that exhausted all candidates and extra candidate attempts. |
@@ -278,6 +279,36 @@ The upstream disabled `mysql` section is accepted; `enabled: true` is rejected.
 This is not full upstream feature parity: NAT/forward modes and MySQL are not
 implemented. `fast_open`, `fast_open_qlen`, `plain_http_response` and `dhparam`
 are parsed for compatibility but not applied.
+
+### TLS session resumption
+
+For TLS 1.3 resumption enable tickets on both peers, as in the example files:
+
+```json
+"ssl": {
+    "reuse_session": true,
+    "session_ticket": true,
+    "session_timeout": 600
+}
+```
+
+`reuse_session` defaults to true; `session_timeout` is in seconds (default
+600). Setting `reuse_session` to false or the timeout to zero disables all
+resumption. If `session_ticket` is omitted or false, TLS 1.2 can still use
+session IDs, but TLS 1.3 uses full handshakes. OpenSSL may impose shorter
+lifetimes. No 0-RTT application data is sent.
+
+Each TCP tunnel or UDP association still opens a new TCP connection and sends
+a new Trojan request. Only TLS handshake state is reused. The client keeps
+one reusable TLS 1.2 session or up to eight single-use TLS 1.3 tickets in
+memory per upstream configuration. TLS 1.3 tickets arrive after handshake
+completion; connections opened immediately in parallel may need full handshakes.
+Successful reloads retire the client cache and replace the server TLS context.
+If the peer declines resumption, OpenSSL can negotiate a full handshake instead.
+
+Use `kill -USR1 <pid>` and compare counter deltas: `tls_resumed / tls_ok` is
+the fraction of successful handshakes that resumed. Run
+`python3 -B tests/resumption.py ./trojan` for the local protocol checks.
 
 ### Authentication, TLS and limits
 

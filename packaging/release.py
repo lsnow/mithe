@@ -16,7 +16,7 @@ SOURCE = COMMON + [
     'Makefile', 'meson.build', 'meson_options.txt', 'sources.txt', 'trojan.h', 'udp.h', 'sjson.h',
     'packaging/release.py', 'packaging/trojan-c@.service.in', 'packaging/trojan-c.conf',
     'tests/benchmark.py', 'tests/install.py', 'tests/interop.py', 'tests/loopback.py',
-    'tests/mock_dns.c', 'tests/security.py', 'tests/reload.py',
+    'tests/mock_dns.c', 'tests/security.py', 'tests/reload.py', 'tests/resumption.py',
 ]
 
 

@@ -67,7 +67,92 @@ static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *out_l
     return SSL_TLSEXT_ERR_OK;
 }
 
-SSL_CTX *tls_context_new(const config_t *cfg)
+/* One generation has one upstream, trust policy, ALPN list and SSL_CTX.
+ * All access, including post-handshake NewSessionTicket, is on the epoll thread. */
+static void remove_session(config_t *cfg, unsigned index)
+{
+    SSL_SESSION_free(cfg->sessions[index].session);
+    cfg->session_count--;
+    memmove(&cfg->sessions[index], &cfg->sessions[index + 1],
+            (cfg->session_count - index) * sizeof(cfg->sessions[0]));
+    cfg->sessions[cfg->session_count].session = NULL;
+}
+
+void tls_retire_cache(config_t *cfg)
+{
+    cfg->cache_retired = true;
+    while (cfg->session_count) {
+        remove_session(cfg, cfg->session_count - 1);
+    }
+}
+
+static bool single_use(const SSL_SESSION *session)
+{
+#ifdef TLS1_3_VERSION
+    return SSL_SESSION_get_protocol_version(session) >= TLS1_3_VERSION;
+#else
+    (void)session;
+    return false;
+#endif
+}
+
+static int cache_session(SSL *ssl, SSL_SESSION *session)
+{
+    config_t *cfg = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
+    if (cfg->cache_retired || (!cfg->ssl.session_ticket && single_use(session))) {
+        return 0;
+    }
+    long lifetime = SSL_SESSION_get_timeout(session);
+    if (lifetime > cfg->ssl.session_timeout) {
+        lifetime = cfg->ssl.session_timeout;
+    }
+    if (lifetime <= 0) {
+        return 0;
+    }
+    unsigned long hint = SSL_SESSION_get_ticket_lifetime_hint(session);
+    if (hint && hint < (unsigned long)lifetime) {
+        lifetime = (long)hint;
+    }
+    /* TLS 1.2 needs only one reusable session. TLS 1.3 may issue several
+     * independent tickets, each of which is offered at most once. */
+    int64_t now = monotonic_ms();
+    for (unsigned i = cfg->session_count; i > 0; i--) {
+        if (cfg->sessions[i - 1].expires_ms <= now || !single_use(session) ||
+            !single_use(cfg->sessions[i - 1].session)) {
+            remove_session(cfg, i - 1);
+        }
+    }
+    if (cfg->session_count == TLS_CACHE_SIZE) {
+        remove_session(cfg, 0);
+    }
+    unsigned i = cfg->session_count++;
+    cfg->sessions[i].session = session;
+    cfg->sessions[i].expires_ms = now + (int64_t)lifetime * 1000;
+    return 1; /* Keep the callback's reference, not the SSL object's reference. */
+}
+
+bool tls_offer_session(config_t *cfg, SSL *ssl)
+{
+    while (cfg->session_count) {
+        unsigned i = cfg->session_count - 1;
+        SSL_SESSION *session = cfg->sessions[i].session;
+        bool valid = cfg->sessions[i].expires_ms > monotonic_ms();
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+        valid = valid && SSL_SESSION_is_resumable(session);
+#endif
+        if (valid && SSL_set_session(ssl, session)) {
+            if (single_use(session)) {
+                remove_session(cfg, i); /* SSL_set_session took its own reference. */
+            }
+            return true;
+        }
+        remove_session(cfg, i);
+        ERR_clear_error();
+    }
+    return false;
+}
+
+SSL_CTX *tls_context_new(config_t *cfg)
 {
     bool server = cfg->run_type == RUN_SERVER;
     unsigned long error;
@@ -108,20 +193,36 @@ SSL_CTX *tls_context_new(const config_t *cfg)
             goto fail;
         }
     }
+    bool reuse = cfg->ssl.reuse_session && cfg->ssl.session_timeout > 0;
+    field = "ssl.reuse_session";
+    if (reuse) {
+        SSL_CTX_set_timeout(ctx, cfg->ssl.session_timeout);
+    } else {
+        SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    }
+    if (!reuse || !cfg->ssl.session_ticket) {
+        SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
+#ifdef TLS1_3_VERSION
+        if (server && !SSL_CTX_set_num_tickets(ctx, 0)) {
+            goto fail;
+        }
+#endif
+    }
+    if (!server && reuse) {
+        if (!SSL_CTX_set_app_data(ctx, cfg)) {
+            goto fail;
+        }
+        SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+        SSL_CTX_sess_set_new_cb(ctx, cache_session);
+    }
     if (server) {
+        static const unsigned char sid[] = "trojan-c";
+        if (!SSL_CTX_set_session_id_context(ctx, sid, sizeof(sid) - 1)) {
+            goto fail;
+        }
         field = "ssl.cert / ssl.key";
         if (!server_credentials(ctx, cfg)) {
             goto fail;
-        }
-        SSL_CTX_set_timeout(ctx, cfg->ssl.session_timeout);
-        if (!cfg->ssl.reuse_session) {
-            SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
-        }
-        if (!cfg->ssl.session_ticket || !cfg->ssl.reuse_session) {
-            SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
-#ifdef TLS1_3_VERSION
-            SSL_CTX_set_num_tickets(ctx, 0);
-#endif
         }
         if (cfg->ssl.prefer_server_cipher) {
             SSL_CTX_set_options(ctx, SSL_OP_CIPHER_SERVER_PREFERENCE);

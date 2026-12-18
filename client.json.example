@@ -27,7 +27,8 @@
             "http/1.1"
         ],
         "reuse_session": true,
-        "session_ticket": false,
+        "session_ticket": true,
+        "session_timeout": 600,
         "curves": "",
         "partial_write": true,
         "accept_moving_write_buffer": true

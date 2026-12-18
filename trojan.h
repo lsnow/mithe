@@ -17,6 +17,7 @@
 #define MAX_PASSWORDS 64
 #define HASH_HEX_LEN 56
 #define MAX_ALPN_OVERRIDES 16
+#define TLS_CACHE_SIZE 8
 
 /* Simple connection pool */
 #define MAX_POOL_SIZE 3
@@ -62,6 +63,12 @@ typedef struct {
     /* Published generations are owned only by the event loop and its endpoints. */
     SSL_CTX *tls;
     unsigned refs;
+    struct {
+        SSL_SESSION *session;
+        int64_t expires_ms;
+    } sessions[TLS_CACHE_SIZE];
+    unsigned session_count;
+    bool cache_retired;
 
     /* Connection pool config: enabled when pool_size > 1 */
     int pool_size;  /* Default: 3, set to 1 to disable pool */
@@ -214,6 +221,7 @@ typedef struct {
     uint64_t udp_frames_in, udp_frames_out;
     int peak_connections;
     uint64_t tls_ok, tls_failed, verify_failed, fallbacks;
+    uint64_t tls_offered, tls_resumed;
     uint64_t dns_queries, dns_hits, dns_failed, dns_timeouts, dns_full;
     uint64_t connect_failed, connect_retries, fd_pauses, udp_rejected;
     uint64_t reloads, reload_failed;
@@ -254,7 +262,9 @@ typedef struct simple_session {
 int config_load(const char *filename, config_t *config);
 void config_release(config_t *cfg);
 int config_reload(server_context_t *ctx);
-SSL_CTX *tls_context_new(const config_t *cfg);
+SSL_CTX *tls_context_new(config_t *cfg);
+bool tls_offer_session(config_t *cfg, SSL *ssl);
+void tls_retire_cache(config_t *cfg);
 
 /* Log functions */
 void log_init(log_level_t level);

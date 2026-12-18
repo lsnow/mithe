@@ -127,6 +127,9 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
             return;
         }
         ctx->tls_ok++;
+        if (SSL_session_reused(conn->ssl)) {
+            ctx->tls_resumed++;
+        }
         conn->state = CONN_STATE_TROJAN_HEADER;
     }
     if (conn->state == CONN_STATE_TROJAN_HEADER) {

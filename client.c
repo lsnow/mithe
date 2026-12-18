@@ -157,6 +157,9 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
         return;
     }
     ctx->tls_ok++;
+    if (SSL_session_reused(conn->ssl)) {
+        ctx->tls_resumed++;
+    }
     connection_t *local = conn->peer;
     bool udp = local->state == CONN_STATE_SOCKS5_UDP;
     int len = trojan_build_header(buffer_write_ptr(&conn->tx_buf), conn->config->password_hashes[0],
@@ -224,6 +227,9 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
             LOG_ERROR("Cannot initialize client TLS");
             connection_close(conn, ctx);
             return;
+        }
+        if (tls_offer_session(conn->config, conn->ssl)) {
+            ctx->tls_offered++;
         }
         conn->state = CONN_STATE_HANDSHAKING;
         connection_start_timer(ctx, conn);
