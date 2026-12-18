@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trojan C · 本机监控</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar"><strong>Trojan C <small>本机监控</small></strong><span id="state" role="status">未连接</span></div></header>
+<main class="wrap">
+  <section id="login">
+    <small>LOCAL / 01</small><h1>连接管理接口</h1>
+    <p>输入启动 trojan-web 时指定的令牌，不是代理密码。令牌仅在当前页面内存中使用。</p>
+    <label for="token">访问令牌</label>
+    <input id="token" type="password" autocomplete="off" maxlength="64" placeholder="64 位十六进制字符">
+    <button id="connect">连接</button>
+    <noscript>请启用 JavaScript。</noscript>
+  </section>
+  <div id="dashboard" hidden>
+    <div class="bar"><div><h1 id="title">运行概览</h1><p id="meta"></p></div>
+      <nav><button id="refresh">刷新</button> <button id="reload" hidden>重载配置</button> <button id="logout">断开</button></nav>
+    </div>
+    <p id="result" role="status"></p>
+    <div class="grid" id="summary"></div>
+    <section><div class="bar"><h2>TCP 实时速率</h2><span id="rates"></span></div>
+      <svg viewBox="0 0 800 108" preserveAspectRatio="none" role="img" aria-label="最近 30 次采样的上传与下载速率">
+        <polyline id="up"></polyline><polyline id="down"></polyline>
+      </svg><small>最近 30 次采样 · 每 2 秒刷新</small>
+    </section>
+    <div id="groups" class="grid"></div>
+    <details><summary>全部统计指标</summary><dl id="raw"></dl></details>
+  </div>
+  <p id="error" role="alert"></p>
+</main>
+</body></html>

@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+WEB = os.environ.get('WITH_WEB') == '1'
 
 
 def run(*command, cwd=ROOT, **environment):
@@ -21,7 +22,9 @@ def check(root, prefix, systemd):
     assert binary.is_file() and os.access(binary, os.X_OK)
     version = (ROOT / 'VERSION').read_text().strip()
     ctl = binary.with_name('trojan-ctl')
-    for exe in (binary, ctl):
+    web = binary.with_name('trojan-web')
+    assert web.exists() == WEB
+    for exe in ([binary, ctl, web] if WEB else [binary, ctl]):
         assert subprocess.check_output([exe, '-v'], text=True).strip() == f'{exe.name} {version}'
     notices = {base / 'share/licenses/trojan-c' / name for name in ['LICENSE', 'THIRD_PARTY_NOTICES']}
     for path in notices:
@@ -49,7 +52,7 @@ def check(root, prefix, systemd):
                 '--recursive-errors=no', 'verify', 'trojan-c@client.service', 'trojan-c@server.service')
         if shutil.which('systemd-sysusers'):
             run('systemd-sysusers', f'--root={root}', '--dry-run')
-    return {binary, ctl, examples / 'client.json.example', examples / 'server.json.example', unit, users} | notices
+    return {binary, ctl, web, examples / 'client.json.example', examples / 'server.json.example', unit, users} | notices
 
 
 def exercise(tmp, builder, systemd):
@@ -60,12 +63,14 @@ def exercise(tmp, builder, systemd):
     config.write_text('preserve me')
     if builder == 'make':
         args = ['make', '-s', '-j2', f'PREFIX={prefix}', f'DESTDIR={root}', f'WITH_SYSTEMD={int(systemd)}']
+        args.append(f'WITH_WEB={int(WEB)}')
         run(*args, 'install')
         paths = check(root, prefix, systemd)
         run(*args, 'uninstall')
     else:
         build = tmp / f'build-{systemd}'
-        run('meson', 'setup', build, ROOT, f'--prefix={prefix}', f'-Dsystemd={str(systemd).lower()}')
+        run('meson', 'setup', build, ROOT, f'--prefix={prefix}', f'-Dsystemd={str(systemd).lower()}',
+            f'-Dweb={str(WEB).lower()}')
         run('meson', 'install', '-C', build, '--destdir', root)
         paths = check(root, prefix, systemd)
         run('ninja', '-C', build, 'uninstall', DESTDIR=str(root))

@@ -216,6 +216,57 @@ instance's `stats` or journal before retrying.
 Exit codes: **0** success, **1** transport or protocol failure, **2** invalid
 arguments, **3** request rejected by the daemon. Local diagnostics go to stderr.
 
+### Local WebUI (Linux, optional)
+
+`trojan-web` is a separate, read-only by default, loopback dashboard for one
+client or server. It displays connection counts, TCP byte totals and rates,
+TLS handshakes, preconnections, Fast Open and the full statistics list. It
+polls every two seconds. No proxy configuration, passwords or private keys
+are read by the HTTP process. The core and CLI do not link libmicrohttpd.
+
+Enable `control_socket` as described below first. Build the optional program
+with Python 3, pkg-config, libmicrohttpd >= 0.9.71 and OpenSSL development files.
+HTML, CSS and JavaScript are embedded; no external assets or Node.js needed.
+
+```bash
+make trojan-web                 # build only the dashboard
+make test-web                   # run local API integration tests
+# Or include it in all build/test/install/uninstall targets: make WITH_WEB=1 ...
+# Meson alternative:
+meson setup build-web -Dweb=true
+meson compile -C build-web
+meson test -C build-web
+```
+
+Run as the socket owner, with a separate private token, in a trusted local
+session. Example using a temporary owner-only file:
+
+```bash
+key=$(mktemp)
+openssl rand -hex 32 > "$key"
+# View the token privately, then enter it in the page, not in the URL.
+./trojan-web -k "$key" -s /run/trojan-c-client/control.sock -p 8080
+# After stopping the dashboard with Ctrl+C:
+rm -f "$key"
+```
+
+Open **http://127.0.0.1:8080/** exactly (not `localhost`). Check the startup
+message before entering the token. The file must be a regular non-symlink,
+owned by the WebUI user, with no group/other permissions, containing 64 hex
+digits and an optional newline. Restart with a new file to rotate the token.
+The UI keeps it in page memory only. Disconnect or close the page before
+stopping the listener. This is local HTTP, not HTTPS: do not expose it through
+port forwarding or a reverse proxy. The token authorizes all enabled operations;
+read-only mode is an HTTP policy, not an OS sandbox for the socket owner.
+
+Only `GET /api/status` and `GET /api/stats` are enabled by default. Start with
+`--allow-reload` to also show a confirmation button for `POST /api/reload`.
+All three require a Bearer token. Reload requires an exact matching Origin,
+accepts no body and is never automatically retried. HTTP 200 carries the v1
+control reply: check `ok` for the actual result. HTTP 502 means communication
+failed; a reload may already have taken effect. There is no configuration editor.
+Standard binary archives omit the WebUI; the source archive includes it.
+
 ### Local management socket (Linux, optional)
 
 Set the top-level `control_socket` in a client or server configuration. The

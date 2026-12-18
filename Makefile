@@ -24,14 +24,28 @@ SRCS := $(file <sources.txt)
 OBJS := $(addprefix $(OBJDIR)/,$(SRCS:.c=.o))
 TARGET = trojan
 
-.PHONY: all clean test install uninstall FORCE
-all: $(TARGET) trojan-ctl
+WITH_WEB ?= 0
+PROGRAMS = $(TARGET) trojan-ctl $(if $(filter 1,$(WITH_WEB)),trojan-web)
+.PHONY: all clean test test-web install uninstall FORCE
+all: $(PROGRAMS)
 
-$(TARGET) trojan-ctl: %: $(OBJDIR)/% FORCE
+$(TARGET) trojan-ctl trojan-web: %: $(OBJDIR)/% FORCE
 	cp -f $< $@
 
-$(OBJDIR)/trojan-ctl: $(OBJDIR)/ctl.o
-	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $< -o $@
+$(OBJDIR)/trojan-ctl: $(OBJDIR)/ctl.o $(OBJDIR)/control_client.o
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $^ -o $@
+
+$(OBJDIR)/web_assets.h: web/embed.py web/index.html web/style.css web/app.js
+	@mkdir -p $(@D)
+	python3 $< $@ $(filter-out $<,$^)
+
+$(OBJDIR)/web.o: $(OBJDIR)/web_assets.h
+$(OBJDIR)/web.o: private CPPFLAGS += -I$(OBJDIR) $(shell pkg-config --cflags libmicrohttpd libcrypto)
+$(OBJDIR)/trojan-web: $(OBJDIR)/web.o $(OBJDIR)/control_client.o
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $^ -o $@ $(shell pkg-config --libs libmicrohttpd libcrypto)
+
+test-web: $(TARGET) trojan-web
+	python3 -B tests/web.py ./$(TARGET) ./trojan-web
 
 $(OBJDIR)/trojan: $(OBJS) sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
@@ -40,7 +54,7 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HARDEN_CFLAGS) -c $< -o $@
 
--include $(OBJS:.o=.d) $(OBJDIR)/ctl.d
+-include $(OBJS:.o=.d) $(OBJDIR)/ctl.d $(OBJDIR)/control_client.d $(OBJDIR)/web.d
 
 $(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=getaddrinfo $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
@@ -48,7 +62,7 @@ $(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
 $(OBJDIR)/test-tfo: $(OBJS) $(OBJDIR)/tests/mock_tfo.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=setsockopt,--wrap=connect $(OBJS) $(OBJDIR)/tests/mock_tfo.o -o $@ $(LDLIBS)
 
-test: all $(OBJDIR)/test-dns $(OBJDIR)/test-tfo
+test: all $(OBJDIR)/test-dns $(OBJDIR)/test-tfo $(if $(filter 1,$(WITH_WEB)),test-web)
 	./$(TARGET) -t -c client.json.example
 	python3 -B tests/security.py ./$(TARGET)
 	python3 -B tests/reload.py ./$(TARGET)
@@ -63,7 +77,7 @@ test: all $(OBJDIR)/test-dns $(OBJDIR)/test-tfo
 
 clean:
 	rm -rf build/make-release build/make-debug build/make-release-* build/make-debug-*
-	rm -f $(TARGET) trojan-ctl $(SRCS:.c=.o)
+	rm -f $(TARGET) trojan-ctl trojan-web $(SRCS:.c=.o)
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -74,7 +88,7 @@ SYSUSERSDIR = $(PREFIX)/lib/sysusers.d
 WITH_SYSTEMD ?= 0
 
 install: all
-	install -Dm755 $(TARGET) trojan-ctl -t "$(DESTDIR)$(BINDIR)"
+	install -Dm755 $(PROGRAMS) -t "$(DESTDIR)$(BINDIR)"
 	install -Dm644 client.json.example server.json.example -t "$(DESTDIR)$(EXAMPLESDIR)"
 	install -Dm644 LICENSE THIRD_PARTY_NOTICES -t "$(DESTDIR)$(LICENSEDIR)"
 ifeq ($(WITH_SYSTEMD),1)
@@ -84,7 +98,7 @@ ifeq ($(WITH_SYSTEMD),1)
 endif
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/$(TARGET)" "$(DESTDIR)$(BINDIR)/trojan-ctl"
+	rm -f $(foreach p,$(PROGRAMS),"$(DESTDIR)$(BINDIR)/$(p)")
 	rm -f "$(DESTDIR)$(LICENSEDIR)/LICENSE" "$(DESTDIR)$(LICENSEDIR)/THIRD_PARTY_NOTICES"
 	rm -f "$(DESTDIR)$(EXAMPLESDIR)/client.json.example" "$(DESTDIR)$(EXAMPLESDIR)/server.json.example"
 ifeq ($(WITH_SYSTEMD),1)

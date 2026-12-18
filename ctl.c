@@ -6,8 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/un.h>
+#include "control_client.h"
 #include <time.h>
 #include <unistd.h>
 
@@ -17,9 +16,6 @@
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #include "sjson.h"
 #pragma GCC diagnostic pop
-
-#define DEFAULT_SOCKET "/run/trojan-c-client/control.sock"
-#define REPLY_MAX 4096
 
 enum { CTL_OK, CTL_IO, CTL_USAGE, CTL_REJECTED };
 static volatile sig_atomic_t stopped;
@@ -49,49 +45,6 @@ static int seconds(const char *text, int maximum)
     }
     long value = strtol(text, NULL, 10);
     return value >= 1 && value <= maximum ? (int)value : -1;
-}
-
-/* One request per socket. In particular, never retry an ambiguous reload. */
-static int exchange(const struct sockaddr_un *addr, const char *cmd, int timeout, char *buf)
-{
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        perror("trojan-ctl: socket");
-        return -1;
-    }
-    struct timeval tv = { .tv_sec = timeout };
-    const char *stage = "set timeout";
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
-        goto fail;
-    }
-    stage = "connect";
-    if (connect(fd, (const struct sockaddr *)addr, sizeof(*addr)) < 0) {
-        goto fail;
-    }
-    stage = "send";
-    if (send(fd, cmd, strlen(cmd), MSG_NOSIGNAL) != (ssize_t)strlen(cmd)) {
-        goto fail;
-    }
-    stage = "receive";
-    ssize_t n = recv(fd, buf, REPLY_MAX, MSG_TRUNC);
-    if (n < 0) {
-        goto fail;
-    }
-    close(fd);
-    if (!n || n > REPLY_MAX || memchr(buf, 0, n)) {
-        fprintf(stderr, "trojan-ctl: empty, oversized or invalid reply\n");
-        return -1;
-    }
-    buf[n] = '\0';
-    return 0;
-fail:
-    if (!stopped) {
-        fprintf(stderr, "trojan-ctl: %s (%s): %s\n", stage, addr->sun_path,
-                errno == EAGAIN ? "timeout or busy" : strerror(errno));
-    }
-    close(fd);
-    return -1;
 }
 
 static bool token(const char *s)
@@ -251,7 +204,12 @@ int main(int argc, char **argv)
     }
     while (!stopped) {
         char buf[REPLY_MAX + 1];
-        if (exchange(&addr, cmd, timeout, buf) < 0) {
+        const char *stage;
+        if (control_exchange(&addr, cmd, timeout, buf, &stage) < 0) {
+            if (!stopped) {
+                fprintf(stderr, "trojan-ctl: %s (%s): %s\n", stage, path,
+                        errno == EAGAIN ? "timeout or busy" : strerror(errno));
+            }
             return stopped ? CTL_OK : CTL_IO;
         }
         int rc = render(cmd, buf, json, watch);

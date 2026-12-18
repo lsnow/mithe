@@ -44,7 +44,7 @@ trojan_exe = executable('trojan',
     install_dir : get_option('bindir')
 )
 
-ctl_exe = executable('trojan-ctl', 'ctl.c',
+ctl_exe = executable('trojan-ctl', 'ctl.c', 'control_client.c',
     pie : true,
     c_args : c_args,
     link_args : link_args,
@@ -53,7 +53,16 @@ ctl_exe = executable('trojan-ctl', 'ctl.c',
 )
 
 test('client config', trojan_exe, args : ['-t', '-c', files('client.json.example')[0]])
-python = find_program('python3', required : false)
+python = find_program('python3', required : get_option('web'))
+if get_option('web')
+    assets = custom_target('web_assets', input : ['web/index.html', 'web/style.css', 'web/app.js'],
+        output : 'web_assets.h', command : [python, files('web/embed.py'), '@OUTPUT@', '@INPUT@'])
+    web_exe = executable('trojan-web', 'web.c', 'control_client.c', assets,
+        pie : true, c_args : c_args, link_args : link_args,
+        dependencies : [dependency('libmicrohttpd', version : '>=0.9.71'), dependency('libcrypto')],
+        install : true)
+    test('Local WebUI', python, args : ['-B', files('tests/web.py')[0], trojan_exe, web_exe])
+endif
 if python.found() and find_program('openssl', required : false).found()
     test('Config, TLS and resource limits', python,
         args : ['-B', files('tests/security.py')[0], trojan_exe])
@@ -118,4 +127,5 @@ summary({
     'Build type': get_option('buildtype'),
     'OpenSSL': openssl_dep.found(),
     'Systemd units': get_option('systemd'),
+    'Local WebUI': get_option('web'),
 }, section: 'Configuration')

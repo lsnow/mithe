@@ -1,0 +1,26 @@
+:root {color-scheme:dark; --line:#283b48; --muted:#9eb4c2; --mint:#54e1b9; --sky:#85bcff}
+* {box-sizing:border-box}
+body {margin:0; background:#0a131d; color:#eff7fa; font:15px/1.6 system-ui,sans-serif; font-variant-numeric:tabular-nums}
+.wrap {width:min(1080px,92%); margin:auto}
+header {border-bottom:1px solid var(--line); padding:16px 0; margin-bottom:32px}
+strong {font-size:19px} strong small {margin-left:12px; font-weight:400}
+.bar {display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px}
+h1,h2,p {margin:0 0 10px} h1 {font-size:26px} h2 {font-size:16px}
+p,small,dt {color:var(--muted)} small {font-size:13px}
+section,details {border:1px solid var(--line); background:#101f2c; padding:20px; border-radius:14px; min-width:0}
+#login {max-width:460px; margin:12vh auto 0; padding:32px} #login small {letter-spacing:.15em; color:var(--mint)}
+label {display:block; margin-top:22px}
+button,input {padding:10px 16px; font:inherit; border:1px solid #395266; border-radius:8px; background:#192f40; color:inherit}
+input {display:block; width:100%; margin:6px 0 18px; background:#0a131d}
+button,summary {cursor:pointer} button:hover {border-color:var(--mint)} button:disabled {opacity:.5}
+#connect {width:100%; background:var(--mint); color:#092826; font-weight:700}
+#state,#result {color:var(--mint)} #error {text-align:center; color:#ffac97; margin:16px auto}
+.grid {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; margin:20px 0}
+#groups {grid-template-columns:repeat(3,minmax(0,1fr))}
+b {display:block; font-size:clamp(18px,2.2vw,28px); overflow-wrap:anywhere}
+dl {display:grid; grid-template-columns:1fr auto; gap:8px; margin-bottom:0} dd {margin:0; text-align:right}
+details {margin-bottom:32px; overflow:auto} #raw {font-family:monospace}
+svg {width:100%; height:124px; margin:12px 0; background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 25%)}
+polyline {fill:none; stroke-width:2; vector-effect:non-scaling-stroke} #up {stroke:var(--mint)} #down {stroke:var(--sky)}
+#rates span:first-child {color:var(--mint)} #rates span:last-child {color:var(--sky); margin-left:18px}
+@media(max-width:760px) {.grid {grid-template-columns:repeat(2,minmax(0,1fr))} #groups {grid-template-columns:1fr} section {padding:14px} button {padding:8px 12px}}
