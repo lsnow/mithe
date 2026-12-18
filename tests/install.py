@@ -32,7 +32,11 @@ def check(root, prefix, systemd):
     if systemd:
         assert f'ExecStart="{prefix}/bin/trojan"' in unit.read_text()
         assert str(root) not in unit.read_text()
+        assert 'ExecReload=/bin/kill -HUP $MAINPID' in unit.read_text()
         if shutil.which('systemd-analyze'):
+            # The empty staging root has no system utilities of its own.
+            (root / 'bin').mkdir(exist_ok=True)
+            shutil.copy2(shutil.which('kill'), root / 'bin/kill')
             run('systemd-analyze', f'--root={root}', '--man=no', '--generators=no',
                 '--recursive-errors=no', 'verify', 'trojan-c@client.service', 'trojan-c@server.service')
         if shutil.which('systemd-sysusers'):

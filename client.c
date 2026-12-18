@@ -77,11 +77,11 @@ static void handle_socks5_auth(connection_t *conn, server_context_t *ctx)
     conn->state = CONN_STATE_SOCKS5_REQ;
 }
 
-static int setup_tls(connection_t *remote, server_context_t *ctx)
+static int setup_tls(connection_t *remote)
 {
-    config_t *cfg = ctx->config;
+    config_t *cfg = remote->config;
     const char *name = cfg->ssl.sni[0] ? cfg->ssl.sni : cfg->remote_addr;
-    remote->ssl = SSL_new(ctx->ssl_ctx);
+    remote->ssl = SSL_new(cfg->tls);
     if (!remote->ssl || !SSL_set_fd(remote->ssl, remote->fd)) {
         return -1;
     }
@@ -133,7 +133,7 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
     }
     remote->peer = conn;
     conn->peer = remote;
-    dial_start(ctx, remote, ctx->config->remote_addr, ctx->config->remote_port);
+    dial_start(ctx, remote, conn->config->remote_addr, conn->config->remote_port);
 }
 
 static void handle_handshaking(connection_t *conn, server_context_t *ctx)
@@ -143,8 +143,10 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
     if (ret <= 0) {
         int err = SSL_get_error(conn->ssl, ret);
         if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            ctx->tls_failed++;
             long verify = SSL_get_verify_result(conn->ssl);
             if (verify != X509_V_OK) {
+                ctx->verify_failed++;
                 LOG_ERROR("TLS certificate verification failed: %s", X509_verify_cert_error_string(verify));
             } else {
                 LOG_ERROR("TLS handshake failed (SSL error %d): %s", err,
@@ -154,9 +156,10 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
         }
         return;
     }
+    ctx->tls_ok++;
     connection_t *local = conn->peer;
     bool udp = local->state == CONN_STATE_SOCKS5_UDP;
-    int len = trojan_build_header(buffer_write_ptr(&conn->tx_buf), ctx->config->password_hashes[0],
+    int len = trojan_build_header(buffer_write_ptr(&conn->tx_buf), conn->config->password_hashes[0],
                                   local->dest_addr, local->dest_port,
                                   udp ? SOCKS5_CMD_UDP_ASSOCIATE : SOCKS5_CMD_CONNECT);
     buffer_advance_write(&conn->tx_buf, len);
@@ -216,7 +219,9 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         return;
     }
     if (conn->state == CONN_STATE_CONNECTING && (events & EPOLLOUT)) {
-        if (setup_tls(conn, ctx) < 0) {
+        if (setup_tls(conn) < 0) {
+            ctx->tls_failed++;
+            LOG_ERROR("Cannot initialize client TLS");
             connection_close(conn, ctx);
             return;
         }

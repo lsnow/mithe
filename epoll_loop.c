@@ -44,20 +44,32 @@ void schedule_expiry(server_context_t *ctx, int64_t deadline)
 void connection_start_timer(server_context_t *ctx, connection_t *conn)
 {
     conn->activity_ms = monotonic_ms();
-    int seconds = timeout_seconds(ctx->config, conn->state);
+    int seconds = timeout_seconds(conn->config, conn->state);
     if (seconds) {
         schedule_expiry(ctx, conn->activity_ms + (int64_t)seconds * 1000);
     }
 }
 
-static void print_stats(const server_context_t *ctx)
+static void print_stats(const server_context_t *ctx, int64_t uptime_ms)
 {
     fprintf(stderr, "stats active=%d udp=%d accepted=%" PRIu64 " rejected=%" PRIu64
             " timeouts=%" PRIu64 " sweeps=%" PRIu64 " tcp_up=%" PRIu64 " tcp_down=%" PRIu64
-            " udp_in=%" PRIu64 " udp_out=%" PRIu64 "\n",
+            " udp_in=%" PRIu64 " udp_out=%" PRIu64
+            " uptime_s=%" PRId64 " peak=%d limit=%d udp_limit=%d"
+            " tls_ok=%" PRIu64 " tls_failed=%" PRIu64 " verify_failed=%" PRIu64
+            " fallbacks=%" PRIu64 " dns_queries=%" PRIu64 " dns_hits=%" PRIu64
+            " dns_failed=%" PRIu64 " dns_timeouts=%" PRIu64 " dns_full=%" PRIu64
+            " connect_failed=%" PRIu64 " connect_retries=%" PRIu64
+            " fd_pauses=%" PRIu64 " udp_rejected=%" PRIu64
+            " reloads=%" PRIu64 " reload_failed=%" PRIu64 "\n",
             ctx->active_connections, ctx->udp_sessions, ctx->accepted, ctx->rejected,
             ctx->timeouts, ctx->sweeps, ctx->upstream_bytes, ctx->downstream_bytes,
-            ctx->udp_frames_in, ctx->udp_frames_out);
+            ctx->udp_frames_in, ctx->udp_frames_out, uptime_ms / 1000,
+            ctx->peak_connections, ctx->config->max_connections, ctx->config->max_udp_sessions,
+            ctx->tls_ok, ctx->tls_failed, ctx->verify_failed, ctx->fallbacks,
+            ctx->dns_queries, ctx->dns_hits, ctx->dns_failed, ctx->dns_timeouts, ctx->dns_full,
+            ctx->connect_failed, ctx->connect_retries, ctx->fd_pauses, ctx->udp_rejected,
+            ctx->reloads, ctx->reload_failed);
 }
 
 int epoll_loop_init(server_context_t *ctx)
@@ -93,6 +105,7 @@ int accept_inbound(server_context_t *ctx, struct sockaddr *addr, socklen_t *len)
         if (errno == EMFILE || errno == ENFILE) {
             /* A level-triggered listener stays readable while the queue is full. */
             LOG_WARN("Descriptor limit reached; pausing accept for one second");
+            ctx->fd_pauses++;
             watch_listener(ctx, false);
             ctx->accept_resume_ms = monotonic_ms() + 1000;
         }
@@ -108,8 +121,17 @@ int accept_inbound(server_context_t *ctx, struct sockaddr *addr, socklen_t *len)
 
 int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events)
 {
+    /* Outbound endpoints inherit the generation of their inbound peer, even
+     * when a SOCKS request or TLS handshake spans a successful reload. */
+    if (conn->inbound || conn->peer) {
+        conn->config = conn->inbound ? ctx->config : conn->peer->config;
+        conn->config->refs++;
+    }
     if (conn->inbound) {
         ctx->active_connections++;
+        if (ctx->active_connections > ctx->peak_connections) {
+            ctx->peak_connections = ctx->active_connections;
+        }
         ctx->accepted++;
     } else if (conn->fd >= 0 && conn->fd == ctx->listen_fd) {
         ctx->listener = conn;
@@ -131,8 +153,8 @@ int connection_watch(server_context_t *ctx, connection_t *conn, uint32_t events)
     if (conn->fd != ctx->listen_fd) {
         connection_start_timer(ctx, conn);
         events |= EPOLLRDHUP;
-        int no_delay = ctx->config->tcp.no_delay;
-        int keep_alive = ctx->config->tcp.keep_alive;
+        int no_delay = conn->config->tcp.no_delay;
+        int keep_alive = conn->config->tcp.keep_alive;
         if (setsockopt(conn->fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) < 0 ||
             setsockopt(conn->fd, SOL_SOCKET, SO_KEEPALIVE, &keep_alive, sizeof(keep_alive)) < 0) {
             LOG_WARN("Failed to configure TCP socket: %s", strerror(errno));
@@ -164,10 +186,16 @@ static void expire_connections(server_context_t *ctx, int64_t now)
     connection_t *next;
     for (connection_t *conn = ctx->connections; conn; conn = next) {
         next = conn->next;
-        int seconds = timeout_seconds(ctx->config, conn->state);
+        if (conn == ctx->listener) {
+            continue;
+        }
+        int seconds = timeout_seconds(conn->config, conn->state);
         int64_t deadline = conn->activity_ms + (int64_t)seconds * 1000;
         if (seconds && now >= deadline) {
             ctx->timeouts++;
+            if (conn->state == CONN_STATE_RESOLVING) {
+                ctx->dns_timeouts++;
+            }
             /* Closing a pair unlinks both endpoints and reuses their next fields. */
             if (next && next == conn->peer) {
                 next = next->next;
@@ -191,19 +219,31 @@ static void expire_connections(server_context_t *ctx, int64_t now)
 int epoll_loop_run(server_context_t *ctx)
 {
     struct epoll_event events[MAX_EVENTS];
-    int64_t sweep = monotonic_ms() + SWEEP_MS;
+    int64_t started = monotonic_ms();
+    int64_t sweep = started + SWEEP_MS;
+    int64_t next_stats = started + (int64_t)ctx->config->stats_interval * 1000;
     int64_t deadline = 0;
     while (ctx->running >= 0 && !ctx->listener_failed) {
-        if (ctx->stats_requested) {
+        if (ctx->running && ctx->reload_requested) {
+            ctx->reload_requested = 0;
+            if (config_reload(ctx) == 0) {
+                next_stats = monotonic_ms() + (int64_t)ctx->config->stats_interval * 1000;
+            }
+        }
+        int64_t before = monotonic_ms();
+        bool periodic = ctx->config->stats_interval && before >= next_stats;
+        if (ctx->stats_requested || periodic) {
             ctx->stats_requested = 0;
-            print_stats(ctx);
+            print_stats(ctx, before - started);
+            if (periodic) {
+                next_stats = before + (int64_t)ctx->config->stats_interval * 1000;
+            }
         }
         if (!ctx->running && ctx->listener) {
             deadline = monotonic_ms() + (int64_t)ctx->config->shutdown_timeout * 1000;
             connection_close(ctx->listener, ctx);
             release_retired(ctx);
         }
-        int64_t before = monotonic_ms();
         if (deadline && (!ctx->active_connections || before >= deadline)) {
             break;
         }
@@ -238,6 +278,7 @@ int epoll_loop_run(server_context_t *ctx)
                 socklen_t len = sizeof(error);
                 if (getsockopt(conn->fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error ||
                     (events[i].events & (EPOLLERR | EPOLLHUP))) {
+                    log_msg(LOG_ALL, "TCP connect failed: %s", error ? strerror(error) : "socket error");
                     dial_retry(ctx, conn);
                     continue;
                 }

@@ -9,11 +9,63 @@ static server_context_t server_ctx;
 
 static void signal_handler(int sig)
 {
+    if (sig == SIGHUP) {
+        server_ctx.reload_requested = 1;
+        return;
+    }
     if (sig == SIGUSR1) {
         server_ctx.stats_requested = 1;
         return;
     }
     server_ctx.running = server_ctx.running > 0 ? 0 : -1;
+}
+
+void config_release(config_t *cfg)
+{
+    if (cfg && --cfg->refs == 0) {
+        SSL_CTX_free(cfg->tls);
+        OPENSSL_clear_free(cfg, sizeof(*cfg));
+    }
+}
+
+/* Keep the configuration at a stable address: the ALPN callback borrows it. */
+static config_t *load_generation(const char *path)
+{
+    config_t *cfg = OPENSSL_zalloc(sizeof(*cfg));
+    if (!cfg || config_load(path, cfg) < 0) {
+        OPENSSL_clear_free(cfg, sizeof(*cfg));
+        return NULL;
+    }
+    cfg->refs = 1;
+    cfg->tls = tls_context_new(cfg);
+    OPENSSL_cleanse(cfg->ssl.key_password, sizeof(cfg->ssl.key_password));
+    if (!cfg->tls) {
+        config_release(cfg);
+        return NULL;
+    }
+    return cfg;
+}
+
+int config_reload(server_context_t *ctx)
+{
+    config_t *old = ctx->config;
+    config_t *next = load_generation(ctx->config_path);
+    if (!next || next->run_type != old->run_type || next->local_port != old->local_port ||
+        strcmp(next->local_addr, old->local_addr) || next->tcp.reuse_port != old->tcp.reuse_port) {
+        fprintf(stderr, "reload failed: %s; keeping previous configuration\n",
+                next ? "listener or mode change requires restart" : "invalid configuration or TLS credentials");
+        config_release(next);
+        ctx->reload_failed++;
+        return -1;
+    }
+    ctx->config = next;
+    ctx->ssl_ctx = next->tls;
+    log_init(next->log_level);
+    resolver_flush(ctx);
+    config_release(old);
+    ctx->reloads++;
+    fprintf(stderr, "reload successful\n");
+    return 0;
 }
 
 void print_usage(const char *prog)
@@ -51,24 +103,16 @@ int main(int argc, char *argv[])
         }
     }
 
-    // Load config
-    config_t config = {0};
     int status = 1;
-    if (config_load(config_file, &config) < 0) {
+    server_ctx.config_path = config_file;
+    server_ctx.config = load_generation(config_file);
+    if (!server_ctx.config) {
         fprintf(stderr, "Failed to load config: %s\n", config_file);
-        goto cleanup;
+        return 1;
     }
-
-    log_init(config.log_level);
-
+    server_ctx.ssl_ctx = server_ctx.config->tls;
+    log_init(server_ctx.config->log_level);
     LOG_INFO("Welcome to trojan %s", TROJAN_VERSION);
-
-    server_ctx.config = &config;
-    server_ctx.ssl_ctx = tls_context_new(&config);
-    OPENSSL_cleanse(config.ssl.key_password, sizeof(config.ssl.key_password));
-    if (!server_ctx.ssl_ctx) {
-        goto cleanup;
-    }
     if (test_config) {
         LOG_INFO("Configuration and TLS credentials validated");
         status = 0;
@@ -76,6 +120,7 @@ int main(int argc, char *argv[])
     }
     signal(SIGPIPE, SIG_IGN);
     signal(SIGUSR1, signal_handler);
+    signal(SIGHUP, signal_handler);
 
     // Initialize epoll
     if (epoll_loop_init(&server_ctx) < 0) {
@@ -87,7 +132,7 @@ int main(int argc, char *argv[])
 
     // Initialize client or server
     int ret;
-    if (config.run_type == RUN_CLIENT) {
+    if (server_ctx.config->run_type == RUN_CLIENT) {
         ret = client_init(&server_ctx);
     } else {
         ret = server_init(&server_ctx);
@@ -96,13 +141,12 @@ int main(int argc, char *argv[])
     if (ret < 0) {
         LOG_FATAL("Failed to initialize");
     } else {
-        LOG_INFO("Starting %s", config.run_type == RUN_CLIENT ? "client" : "server");
+        LOG_INFO("Starting %s", server_ctx.config->run_type == RUN_CLIENT ? "client" : "server");
         status = epoll_loop_run(&server_ctx) == 0 ? 0 : 1;
         LOG_INFO("Shutting down...");
     }
     epoll_loop_cleanup(&server_ctx);
 cleanup:
-    SSL_CTX_free(server_ctx.ssl_ctx);
-    OPENSSL_cleanse(&config, sizeof(config));
+    config_release(server_ctx.config);
     return status;
 }

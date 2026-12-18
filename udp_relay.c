@@ -74,6 +74,7 @@ void udp_cleanup(connection_t *tls)
 int udp_start(server_context_t *ctx, connection_t *tls)
 {
     if (ctx->udp_sessions >= ctx->config->max_udp_sessions) {
+        ctx->udp_rejected++;
         return -1;
     }
     struct udp_session *s = tls->udp = calloc(1, sizeof(*s));

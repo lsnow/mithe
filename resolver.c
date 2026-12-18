@@ -126,6 +126,7 @@ int resolver_init(server_context_t *ctx)
     sigaddset(&blocked, SIGINT);
     sigaddset(&blocked, SIGTERM);
     sigaddset(&blocked, SIGUSR1);
+    sigaddset(&blocked, SIGHUP);
     if (pthread_sigmask(SIG_BLOCK, &blocked, &saved)) {
         resolver_cleanup(ctx);
         return -1;
@@ -141,6 +142,11 @@ int resolver_init(server_context_t *ctx)
         return -1;
     }
     return 0;
+}
+
+void resolver_flush(server_context_t *ctx)
+{
+    memset(ctx->resolver->cache, 0, sizeof(ctx->resolver->cache));
 }
 
 void dial_cancel(server_context_t *ctx, connection_t *conn)
@@ -160,7 +166,7 @@ void dial_cancel(server_context_t *ctx, connection_t *conn)
 void dial_retry(server_context_t *ctx, connection_t *conn)
 {
     struct dial *d = conn->dial;
-    if (ctx->config->tcp.prefer_ipv4 && !d->next && d->addresses.count > 1) {
+    if (conn->config->tcp.prefer_ipv4 && !d->next && d->addresses.count > 1) {
         /* Apply preference only to this TCP dial, never to the shared DNS cache. */
         addresses_t ordered = {0};
         for (int pass = 0; pass < 2; pass++) {
@@ -179,6 +185,9 @@ void dial_retry(server_context_t *ctx, connection_t *conn)
         conn->fd = -1;
     }
     while (d->next < d->addresses.count) {
+        if (d->next) {
+            ctx->connect_retries++;
+        }
         struct sockaddr_storage addr = d->addresses.addr[d->next++];
         socklen_t len;
         if (addr.ss_family == AF_INET) {
@@ -201,6 +210,7 @@ void dial_retry(server_context_t *ctx, connection_t *conn)
         connection_watch(ctx, conn, EPOLLIN | EPOLLOUT | EPOLLET);
         return;
     }
+    ctx->connect_failed++;
     LOG_WARN("No reachable address for %s:%u", d->query.host, d->port);
     connection_close(conn, ctx);
 }
@@ -229,12 +239,13 @@ static int lookup(server_context_t *ctx, connection_t *conn, const char *host, u
     for (unsigned i = 0; i < DNS_CACHE; i++) {
         cache_entry_t *entry = &r->cache[i];
         if (entry->expires > now && !strcmp(entry->host, host)) {
+            ctx->dns_hits++;
             d->addresses = entry->addresses;
             return 1;
         }
     }
-    if (ctx->config->dns_timeout) {
-        d->query.deadline = now + (int64_t)ctx->config->dns_timeout * 1000;
+    if (conn->config->dns_timeout) {
+        d->query.deadline = now + (int64_t)conn->config->dns_timeout * 1000;
         schedule_expiry(ctx, d->query.deadline);
     }
     for (unsigned i = 0; i < DNS_PENDING; i++) {
@@ -244,11 +255,13 @@ static int lookup(server_context_t *ctx, connection_t *conn, const char *host, u
             d->query.id = id;
             if (send(r->channel[0], &d->query, sizeof(d->query), MSG_DONTWAIT | MSG_NOSIGNAL)
                     == sizeof(d->query)) {
+                ctx->dns_queries++;
                 return 0;
             }
             break;
         }
     }
+    ctx->dns_full++;
     LOG_WARN("DNS queue full");
     return -1;
 }
@@ -283,6 +296,7 @@ void udp_check_dns(server_context_t *ctx, connection_t *tls, int64_t now)
     int64_t deadline = tls->dial->query.deadline;
     if (deadline && now >= deadline) {
         ctx->timeouts++;
+        ctx->dns_timeouts++;
         dial_cancel(ctx, tls);
         udp_lookup_done(ctx, tls, NULL);
     } else {
@@ -304,6 +318,12 @@ void resolver_dispatch(server_context_t *ctx)
         struct dial *d = conn->dial;
         int64_t now = monotonic_ms();
         if (!answer.addresses.count || (d->query.deadline && now >= d->query.deadline)) {
+            if (d->query.deadline && now >= d->query.deadline) {
+                ctx->timeouts++;
+                ctx->dns_timeouts++;
+            } else {
+                ctx->dns_failed++;
+            }
             LOG_WARN("DNS lookup failed or expired for %s", d->query.host);
             if (conn->state == CONN_STATE_UDP_TUNNEL) {
                 dial_cancel(ctx, conn);
@@ -313,7 +333,7 @@ void resolver_dispatch(server_context_t *ctx)
             }
             continue;
         }
-        if (ctx->config->dns_cache_ttl) {
+        if (conn->config == ctx->config && ctx->config->dns_cache_ttl) {
             cache_entry_t *entry = &r->cache[r->cursor++ % DNS_CACHE];
             strcpy(entry->host, d->query.host);
             entry->expires = now + (int64_t)ctx->config->dns_cache_ttl * 1000;

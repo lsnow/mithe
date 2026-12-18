@@ -34,6 +34,8 @@ void server_handle_accept(server_context_t *ctx)
     }
     conn->ssl = SSL_new(ctx->ssl_ctx);
     if (!conn->ssl || !SSL_set_fd(conn->ssl, fd)) {
+        ctx->tls_failed++;
+        LOG_ERROR("Cannot initialize server TLS");
         connection_free(conn);
         return;
     }
@@ -70,7 +72,7 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
     }
     size_t consumed = 0;
     uint8_t command;
-    int ret = trojan_parse_header(buffer_read_ptr(in), avail, ctx->config,
+    int ret = trojan_parse_header(buffer_read_ptr(in), avail, conn->config,
                                   conn->dest_addr, &conn->dest_port, &consumed, &command);
     if (ret > 0) {
         return; /* Incomplete header, wait for another TLS record. */
@@ -84,8 +86,11 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
         }
         return;
     }
-    const char *addr = ret < 0 ? ctx->config->target_addr : conn->dest_addr;
-    uint16_t port = ret < 0 ? fallback_port(ctx->config, conn->ssl) : conn->dest_port;
+    if (ret < 0) {
+        ctx->fallbacks++;
+    }
+    const char *addr = ret < 0 ? conn->config->target_addr : conn->dest_addr;
+    uint16_t port = ret < 0 ? fallback_port(conn->config, conn->ssl) : conn->dest_port;
     connection_t *dest = connection_new(-1, CONN_TYPE_SERVER);
     if (!dest) {
         connection_close(conn, ctx);
@@ -114,10 +119,14 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         if (ret <= 0) {
             int err = SSL_get_error(conn->ssl, ret);
             if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                ctx->tls_failed++;
+                log_msg(LOG_ALL, "Server TLS handshake failed (SSL error %d): %s", err,
+                        ERR_error_string(ERR_get_error(), NULL));
                 connection_close(conn, ctx);
             }
             return;
         }
+        ctx->tls_ok++;
         conn->state = CONN_STATE_TROJAN_HEADER;
     }
     if (conn->state == CONN_STATE_TROJAN_HEADER) {

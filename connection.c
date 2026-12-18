@@ -46,6 +46,7 @@ void connection_free(connection_t *conn)
         close(conn->fd);
     }
 
+    config_release(conn->config);
     free(conn);
 }
 

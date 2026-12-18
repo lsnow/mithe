@@ -169,8 +169,8 @@ def check_addresses(directory, target, cert, key):
 def check_dns(directory, target, cert, key):
     log = directory / 'queries'
     os.environ['TEST_DNS_LOG'] = str(log)
-    with proxy(directory, 'server', dict(cert=cert, key=key), dns_timeout=1,
-               dns_cache_ttl=1) as (server, _):
+    with tempfile.TemporaryFile() as diag, proxy(directory, 'server', dict(cert=cert, key=key),
+            dns_timeout=1, dns_cache_ttl=1, stderr=diag) as (server, proc):
         with proxy(directory, 'client', dict(cert=cert, sni='localhost'), server) as (client, _):
             with socket.create_connection((HOST, client), timeout=4) as slow:
                 request(slow, target.getsockname()[1], host='slow.test')
@@ -196,6 +196,9 @@ def check_dns(directory, target, cert, key):
             assert log.read_text().splitlines().count('retry.test') == 2
             check_udp_dns(client)
             assert log.read_text().splitlines().count('udp.test') == 1
+            report = read_stats(proc, diag)
+            assert b'dns_hits=2 dns_failed=1 dns_timeouts=2 ' in report, report
+            assert b'connect_retries=3 ' in report, report
 
 
 def endpoint(host, port):
@@ -379,6 +382,17 @@ def check_backpressure(client, target):
             assert task.result(timeout=6) == data
 
 
+def read_stats(proc, log):
+    start = os.fstat(log.fileno()).st_size
+    proc.send_signal(signal.SIGUSR1)
+    for _ in range(100):
+        report = os.pread(log.fileno(), 4096, start)
+        if b'stats active=' in report and report.endswith(b'\n'):
+            return report
+        time.sleep(.01)
+    raise AssertionError(report)
+
+
 def check_relay_stats(directory, target, cert, server):
     # Cross both the SOCKS5 read limit and several TLS record boundaries.
     early = os.urandom(65537)
@@ -392,12 +406,7 @@ def check_relay_stats(directory, target, cert, server):
                 assert receive(dest, len(early)) == early
                 dest.sendall(b'reply')
                 assert receive(sock, 5) == b'reply'
-                proc.send_signal(signal.SIGUSR1)
-                for _ in range(100):
-                    report = os.pread(log.fileno(), 4096, 0)
-                    if b'stats active=' in report:
-                        break
-                    time.sleep(.01)
+                report = read_stats(proc, log)
                 assert b'stats active=1 udp=0' in report, report
                 assert b'tcp_up=65537 tcp_down=5' in report, report
                 sock.sendall(b'still open')

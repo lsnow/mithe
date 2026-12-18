@@ -57,6 +57,11 @@ typedef struct {
     int max_connections;
     int max_udp_sessions;
     int shutdown_timeout;
+    int stats_interval;
+
+    /* Published generations are owned only by the event loop and its endpoints. */
+    SSL_CTX *tls;
+    unsigned refs;
 
     /* Connection pool config: enabled when pool_size > 1 */
     int pool_size;  /* Default: 3, set to 1 to disable pool */
@@ -173,6 +178,7 @@ typedef struct connection {
     conn_state_t state;
     int64_t activity_ms;
     struct dial *dial;
+    config_t *config;
     bool inbound;
     bool read_eof;
     bool write_closed;
@@ -206,6 +212,13 @@ typedef struct {
     uint64_t accepted, rejected, timeouts, sweeps;
     uint64_t upstream_bytes, downstream_bytes;
     uint64_t udp_frames_in, udp_frames_out;
+    int peak_connections;
+    uint64_t tls_ok, tls_failed, verify_failed, fallbacks;
+    uint64_t dns_queries, dns_hits, dns_failed, dns_timeouts, dns_full;
+    uint64_t connect_failed, connect_retries, fd_pauses, udp_rejected;
+    uint64_t reloads, reload_failed;
+    const char *config_path;
+    volatile sig_atomic_t reload_requested;
     volatile sig_atomic_t stats_requested;
     volatile sig_atomic_t running;
 } server_context_t;
@@ -239,6 +252,8 @@ typedef struct simple_session {
 
 /* Config functions */
 int config_load(const char *filename, config_t *config);
+void config_release(config_t *cfg);
+int config_reload(server_context_t *ctx);
 SSL_CTX *tls_context_new(const config_t *cfg);
 
 /* Log functions */
@@ -273,6 +288,7 @@ int accept_inbound(server_context_t *ctx, struct sockaddr *addr, socklen_t *len)
 int resolver_init(server_context_t *ctx);
 void resolver_cleanup(server_context_t *ctx);
 void resolver_dispatch(server_context_t *ctx);
+void resolver_flush(server_context_t *ctx);
 void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port);
 void dial_retry(server_context_t *ctx, connection_t *conn);
 void dial_cancel(server_context_t *ctx, connection_t *conn);

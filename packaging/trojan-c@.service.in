@@ -9,6 +9,7 @@ Group=trojan-c
 WorkingDirectory=/etc/trojan-c
 ExecStartPre="@BINDIR@/trojan" -t -c /etc/trojan-c/%i.json
 ExecStart="@BINDIR@/trojan" -c /etc/trojan-c/%i.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s

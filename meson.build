@@ -41,6 +41,8 @@ python = find_program('python3', required : false)
 if python.found() and find_program('openssl', required : false).found()
     test('Config, TLS and resource limits', python,
         args : ['-B', files('tests/security.py')[0], trojan_exe])
+    test('Live reload and runtime stats', python,
+        args : ['-B', files('tests/reload.py')[0], trojan_exe])
     loopback = files('tests/loopback.py')[0]
     test('TCP loopback', python, args : [loopback, trojan_exe])
     test('UDP loopback and framing', python, args : [loopback, trojan_exe, '--udp'])

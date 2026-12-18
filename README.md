@@ -167,6 +167,46 @@ that process. `active` and `udp` are current inbound connections and UDP session
 respectively. `udp_in` and `udp_out` count decoded and queued tunnel frames,
 not confirmed delivery. Counters accumulate per process until restart.
 
+The same `stats` line is emitted periodically if `stats_interval` is positive.
+Both reporting modes write directly to stderr, independent of `log_level`.
+The following additional counters help distinguish failure stages:
+
+| Fields | Meaning |
+|---|---|
+| `uptime_s`, `peak`, `limit`, `udp_limit` | Monotonic uptime, peak inbound connections and current admission limits. |
+| `tls_ok`, `tls_failed`, `verify_failed` | Completed TLS handshakes, TLS setup/handshake errors and the certificate verification subset. |
+| `fallbacks` | Server requests sent to fallback, including ordinary non-Trojan traffic; not necessarily authentication failures. |
+| `dns_queries`, `dns_hits`, `dns_failed`, `dns_timeouts`, `dns_full` | Queued DNS lookups, cache hits, negative results, expired lookups and queue refusals. Numeric addresses bypass DNS. |
+| `connect_failed`, `connect_retries` | TCP dials that exhausted all candidates and extra candidate attempts. |
+| `fd_pauses`, `udp_rejected` | Accept pauses due to descriptor exhaustion and UDP admission limit refusals. |
+| `reloads`, `reload_failed` | Successful and rejected reload attempts. |
+
+### Reloading a running instance
+
+Replace the configuration atomically at the original `-c` path. Validate it
+with the same working directory and permissions as the running process, then
+signal that process or use the installed systemd template:
+
+```bash
+trojan -t -c /etc/trojan-c/server.json
+kill -HUP <pid>   # or: systemctl reload trojan-c@server.service
+```
+
+Reload is asynchronous. Check stderr or the journal for `reload successful`
+or `reload failed`; systemctl only confirms signal dispatch. Repeated signals
+can coalesce. The event loop reads the file and builds a fresh TLS context
+between event batches, so keep configuration and credentials on fast local
+storage. Invalid JSON, unusable TLS material, or changes to `run_type`,
+`local_addr`, `local_port` or `tcp.reuse_port` leave the old generation active.
+Changing any of those four listener settings requires a restart.
+
+New inbound connections get the new passwords, credentials, upstream and
+socket/timeout settings. Existing connections (including pending handshakes
+and UDP associations) retain their generation until closed. Restart for
+immediate revocation. Admission limits, logging, reporting, DNS cache policy
+and shutdown grace apply process-wide. Reload flushes the DNS cache without
+cancelling outstanding lookups. Counters survive reloads.
+
 ### Dependencies
 
 - GCC or compatible C compiler
@@ -257,6 +297,7 @@ or newer. Client certificate-chain and hostname verification default to on.
 | --- | ---: | --- |
 | `max_connections` | 4096 | Maximum accepted sessions, including handshakes. Outbound sockets do not count twice. |
 | `max_udp_sessions` | 256 | Additional per-process limit on UDP associations. Zero disables UDP. |
+| `stats_interval` | 0 | Seconds between aggregate stderr reports. Zero disables periodic reporting. |
 | `shutdown_timeout` | 2 | Seconds to drain existing connections after SIGINT/SIGTERM. Zero closes immediately. |
 
 A second shutdown signal ends draining early. Shutdown still waits for running

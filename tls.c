@@ -117,5 +117,6 @@ fail:
     fprintf(stderr, "TLS configuration failed for %s: %s\n", field,
             error ? ERR_error_string(error, NULL) : "unsupported setting");
     SSL_CTX_free(ctx);
+    ERR_clear_error(); /* Failed reloads must not contaminate live SSL I/O. */
     return NULL;
 }
