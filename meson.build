@@ -120,9 +120,9 @@ install_data('server.json.example',
 if get_option('systemd')
     unit = configuration_data()
     unit.set('BINDIR', get_option('prefix') / get_option('bindir'))
-    configure_file(input : 'packaging/trojan-c@.service.in', output : 'trojan-c@.service',
+    configure_file(input : 'systemd/trojan-c@.service.in', output : 'trojan-c@.service',
         configuration : unit, install_dir : 'lib/systemd/system')
-    install_data('packaging/trojan-c.conf', install_dir : 'lib/sysusers.d')
+    install_data('systemd/trojan-c.conf', install_dir : 'lib/sysusers.d')
 endif
 
 # Summary

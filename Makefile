@@ -94,9 +94,9 @@ install: all
 	install -Dm644 client.json.example server.json.example -t "$(DESTDIR)$(EXAMPLESDIR)"
 	install -Dm644 LICENSE THIRD_PARTY_NOTICES -t "$(DESTDIR)$(LICENSEDIR)"
 ifeq ($(WITH_SYSTEMD),1)
-	awk -v bindir='$(BINDIR)' '{gsub(/@BINDIR@/, bindir); print}' packaging/trojan-c@.service.in > $(OBJDIR)/trojan-c@.service
+	awk -v bindir='$(BINDIR)' '{gsub(/@BINDIR@/, bindir); print}' systemd/trojan-c@.service.in > $(OBJDIR)/trojan-c@.service
 	install -Dm644 $(OBJDIR)/trojan-c@.service "$(DESTDIR)$(UNITDIR)/trojan-c@.service"
-	install -Dm644 packaging/trojan-c.conf "$(DESTDIR)$(SYSUSERSDIR)/trojan-c.conf"
+	install -Dm644 systemd/trojan-c.conf "$(DESTDIR)$(SYSUSERSDIR)/trojan-c.conf"
 endif
 
 uninstall:
