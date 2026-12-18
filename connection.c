@@ -55,6 +55,9 @@ void connection_close(connection_t *conn, server_context_t *ctx)
     if (!conn || conn->state == CONN_STATE_CLOSING) {
         return;
     }
+    if (conn->preconnect_slot) {
+        preconnect_closed(ctx, conn);
+    }
     conn->state = CONN_STATE_CLOSING;
     if (conn->inbound) {
         ctx->active_connections--;

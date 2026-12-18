@@ -5,6 +5,7 @@ connection.c
 crypto.c
 epoll_loop.c
 log.c
+preconnect.c
 resolver.c
 server.c
 socks5.c

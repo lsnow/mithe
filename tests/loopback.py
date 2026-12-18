@@ -393,6 +393,18 @@ def read_stats(proc, log):
     raise AssertionError(report)
 
 
+def wait_stats(proc, log, **expected):
+    deadline = time.monotonic() + 4
+    while True:
+        line = next(s for s in read_stats(proc, log).splitlines() if s.startswith(b'stats '))
+        report = {k: int(v) for k, v in (p.split('=') for p in line.decode().split()[1:])}
+        if all(report[k] == v for k, v in expected.items()):
+            return report
+        if time.monotonic() >= deadline:
+            raise AssertionError((expected, report))
+        time.sleep(.01)
+
+
 def check_relay_stats(directory, target, cert, server):
     # Cross both the SOCKS5 read limit and several TLS record boundaries.
     early = os.urandom(65537)

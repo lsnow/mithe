@@ -15,6 +15,7 @@
 #define UDP_BUFFER_SIZE 65535
 #define UDP_TIMEOUT 60
 #define MAX_PASSWORDS 64
+#define MAX_PRECONNECT 16
 #define HASH_HEX_LEN 56
 #define MAX_ALPN_OVERRIDES 16
 #define TLS_CACHE_SIZE 8
@@ -59,6 +60,8 @@ typedef struct {
     int max_udp_sessions;
     int shutdown_timeout;
     int stats_interval;
+    int preconnect_size;
+    int preconnect_timeout;
 
     /* Published generations are owned only by the event loop and its endpoints. */
     SSL_CTX *tls;
@@ -114,6 +117,7 @@ typedef struct {
 typedef enum {
     CONN_STATE_INIT,
     CONN_STATE_HANDSHAKING,
+    CONN_STATE_PRECONNECTED,
     CONN_STATE_SOCKS5_AUTH,
     CONN_STATE_SOCKS5_REQ,
     CONN_STATE_SOCKS5_UDP,
@@ -186,6 +190,7 @@ typedef struct connection {
     int64_t activity_ms;
     struct dial *dial;
     config_t *config;
+    unsigned preconnect_slot; /* One-based; zero for normal connections. */
     bool inbound;
     bool read_eof;
     bool write_closed;
@@ -225,6 +230,13 @@ typedef struct {
     uint64_t dns_queries, dns_hits, dns_failed, dns_timeouts, dns_full;
     uint64_t connect_failed, connect_retries, fd_pauses, udp_rejected;
     uint64_t reloads, reload_failed;
+    struct {
+        connection_t *slots[MAX_PRECONNECT];
+        unsigned count, ready;
+        int64_t retry_ms;
+        unsigned delay_ms;
+        uint64_t hits, misses, expired, failed;
+    } preconnect;
     const char *config_path;
     volatile sig_atomic_t reload_requested;
     volatile sig_atomic_t stats_requested;
@@ -318,6 +330,13 @@ void connection_close(connection_t *conn, server_context_t *ctx);
 int create_listening_socket(const char *addr, uint16_t port, bool reuse_port);
 
 /* Client functions with pool */
+void preconnect_fill(server_context_t *ctx, int64_t now);
+void preconnect_reset(server_context_t *ctx);
+void preconnect_closed(server_context_t *ctx, connection_t *conn);
+void preconnect_ready(server_context_t *ctx, connection_t *conn);
+bool preconnect_healthy(connection_t *conn);
+connection_t *preconnect_take(server_context_t *ctx, config_t *cfg);
+
 int client_init(server_context_t *ctx);
 void client_handle_accept(server_context_t *ctx);
 void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events);

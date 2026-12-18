@@ -102,6 +102,8 @@ static int setup_tls(connection_t *remote)
     return 0;
 }
 
+static void start_tunnel(connection_t *conn, server_context_t *ctx);
+
 static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
 {
     buffer_t *in = &conn->tx_buf;
@@ -126,7 +128,14 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
         connection_close(conn, ctx);
         return;
     }
-    connection_t *remote = connection_new(-1, CONN_TYPE_CLIENT);
+    connection_t *remote = preconnect_take(ctx, conn->config);
+    if (remote) {
+        remote->peer = conn;
+        conn->peer = remote;
+        start_tunnel(remote, ctx);
+        return;
+    }
+    remote = connection_new(-1, CONN_TYPE_CLIENT);
     if (!remote) {
         connection_close(conn, ctx);
         return;
@@ -160,6 +169,16 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
     if (SSL_session_reused(conn->ssl)) {
         ctx->tls_resumed++;
     }
+    if (conn->preconnect_slot) {
+        preconnect_ready(ctx, conn);
+        return;
+    }
+    start_tunnel(conn, ctx);
+}
+
+/* Both fresh and preconnected TLS sockets send exactly one standard header. */
+static void start_tunnel(connection_t *conn, server_context_t *ctx)
+{
     connection_t *local = conn->peer;
     bool udp = local->state == CONN_STATE_SOCKS5_UDP;
     int len = trojan_build_header(buffer_write_ptr(&conn->tx_buf), conn->config->password_hashes[0],
@@ -193,6 +212,7 @@ static void handle_handshaking(connection_t *conn, server_context_t *ctx)
     conn->state = local->state = CONN_STATE_PROXYING;
     connection_start_timer(ctx, conn);
     local->activity_ms = conn->activity_ms;
+    connection_relay(conn, ctx, true);
 }
 
 void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events)
@@ -201,7 +221,10 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         connection_close(conn, ctx);
         return;
     }
-    bool starting = conn->state != CONN_STATE_PROXYING;
+    if (conn->preconnect_slot && (events & EPOLLRDHUP)) {
+        connection_close(conn, ctx);
+        return;
+    }
     /* ET: advance immediately after each transition, without waiting for a new edge. */
     if (conn->state == CONN_STATE_SOCKS5_AUTH) {
         handle_socks5_auth(conn, ctx);
@@ -236,8 +259,10 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
     }
     if (conn->state == CONN_STATE_HANDSHAKING) {
         handle_handshaking(conn, ctx);
+    } else if (conn->state == CONN_STATE_PROXYING) {
+        connection_relay(conn, ctx, false);
     }
-    if (conn->state == CONN_STATE_PROXYING) {
-        connection_relay(conn, ctx, starting);
+    if (conn->state == CONN_STATE_PRECONNECTED && !preconnect_healthy(conn)) {
+        connection_close(conn, ctx);
     }
 }

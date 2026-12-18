@@ -49,7 +49,8 @@ def config_checks(directory, cert, key):
     os.mkfifo(fifo)
     result = subprocess.run([BINARY, '-t', '-c', fifo], capture_output=True, timeout=3)
     assert result.returncode == 1 and b'regular file' in result.stderr
-    for fields in [dict(run_type='other'), dict(remote_addr=''), dict(local_addr='invalid'),
+    for fields in [dict(preconnect_size=-1), dict(preconnect_size=17), dict(preconnect_timeout=0),
+                   dict(preconnect_timeout=3601), dict(run_type='other'), dict(remote_addr=''), dict(local_addr='invalid'),
                    dict(local_port=0), dict(remote_port=65536), dict(idle_timeout=-1),
                    dict(log_level=1.5), dict(max_connections=0), dict(max_udp_sessions=-1),
                    dict(shutdown_timeout='3'), dict(password=[]), dict(password='not-for-logs'),
@@ -72,6 +73,7 @@ def config_checks(directory, cert, key):
     Path(key).chmod(0o640)
     validate(example, True)
     Path(key).chmod(0o600)
+    validate({**example, 'preconnect_size': 1})
     validate({**example, 'mysql': {'enabled': True}})
     validate({**example, 'ssl': {**example['ssl'], 'alpn_port_override': {'h2': 65536}}})
     validate({**example, 'ssl': {**example['ssl'], 'alpn': ['x' * 256]}})

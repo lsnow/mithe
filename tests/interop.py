@@ -5,7 +5,7 @@ from pathlib import Path
 import socket
 import tempfile
 
-from loopback import HOST, associate, certificate, endpoint, proxy, receive
+from loopback import HOST, associate, certificate, endpoint, proxy, receive, wait_stats
 
 
 def check_tcp(port, target):
@@ -59,6 +59,14 @@ def run(directory, local, reference):
                     print(f'{name}: TCP OK', flush=True)
                     check_udp(port)
                     print(f'{name}: UDP OK', flush=True)
+                if client_bin == local:
+                    with tempfile.TemporaryFile() as log, proxy(directory, 'client', client_tls, server,
+                            binary=local, stderr=log, preconnect_size=2) as (port, proc):
+                        wait_stats(proc, log, preconnect_ready=2)
+                        check_tcp(port, target)
+                        check_udp(port)
+                        wait_stats(proc, log, preconnect_hits=2, preconnect_misses=0)
+                        print(f'{name}: preconnected TCP and UDP OK', flush=True)
 
 
 if __name__ == '__main__':

@@ -189,7 +189,7 @@ static int parse_config(sjson_node *root, config_t *cfg)
     *cfg = (config_t){
         .run_type = server ? RUN_SERVER : RUN_CLIENT,
         .local_port = server ? 443 : 1080, .remote_port = 443, .target_port = 80,
-        .log_level = LOG_INFO, .pool_size = 3,
+        .log_level = LOG_INFO, .pool_size = 3, .preconnect_timeout = 5,
         .dns_timeout = 5, .dns_cache_ttl = 60, .connect_timeout = 10,
         .handshake_timeout = 10, .idle_timeout = 300, .udp_timeout = UDP_TIMEOUT,
         .max_connections = 4096, .max_udp_sessions = 256, .shutdown_timeout = 2,
@@ -243,6 +243,10 @@ static int parse_config(sjson_node *root, config_t *cfg)
         NUMBER(*cfg, udp_timeout, 0, INT_MAX)
         NUMBER(*cfg, shutdown_timeout, 0, INT_MAX)
         NUMBER(*cfg, stats_interval, 0, INT_MAX)
+        if (!server) {
+            NUMBER(*cfg, preconnect_size, 0, MAX_PRECONNECT)
+            NUMBER(*cfg, preconnect_timeout, 1, 3600)
+        }
         NUMBER(*cfg, max_connections, 1, INT_MAX)
         NUMBER(*cfg, max_udp_sessions, 0, INT_MAX)
         NUMBER(*cfg, pool_size, 1, MAX_POOL_SIZE)

@@ -115,7 +115,8 @@ and journal logs are uncolored. Set `NO_COLOR=1` to disable terminal colors.
 
 Both builds read `sources.txt` and include TCP and UDP forwarding.
 `client_pool.c` and `server_session.c` are experimental and are not linked.
-`pool_size` does not activate the pool in this build.
+`pool_size` does not activate the experimental pool in this build. The separate
+`preconnect_size` option enables standard single-use TLS preconnections.
 
 ```bash
 make test
@@ -181,6 +182,9 @@ The following additional counters help distinguish failure stages:
 | `connect_failed`, `connect_retries` | TCP dials that exhausted all candidates and extra candidate attempts. |
 | `fd_pauses`, `udp_rejected` | Accept pauses due to descriptor exhaustion and UDP admission limit refusals. |
 | `reloads`, `reload_failed` | Successful and rejected reload attempts. |
+| `preconnect_ready`, `preconnect_pending` | Idle TLS sockets and speculative DNS/connect/handshake operations. |
+| `preconnect_hits`, `preconnect_misses` | Eligible requests assigned an idle socket or sent through the regular dial path. |
+| `preconnect_expired`, `preconnect_failed` | Unused sockets retired at the idle deadline and failures before assignment, including peer disconnects. |
 
 ### Reloading a running instance
 
@@ -280,6 +284,38 @@ This is not full upstream feature parity: NAT/forward modes and MySQL are not
 implemented. `fast_open`, `fast_open_qlen`, `plain_http_response` and `dhparam`
 are parsed for compatibility but not applied.
 
+### Single-use TLS preconnections (client only)
+
+To move DNS, TCP connect and TLS handshake work ahead of a SOCKS request,
+set these **top-level** fields in the client JSON:
+
+```json
+{
+    "preconnect_size": 2,
+    "preconnect_timeout": 5
+}
+```
+
+`preconnect_size` defaults to **0** (off). It bounds the total number of idle
+and in-progress sockets (0–16), not active tunnels. `preconnect_timeout` is the
+idle lifetime in seconds after handshake (1–3600, default 5). Set it comfortably
+below the server's deadline for receiving the first Trojan header, allowing for
+network latency and handshake time. No server configuration change is required.
+
+The client sends no Trojan header or application traffic until it has a valid
+SOCKS5 CONNECT or UDP ASSOCIATE request. It takes the oldest healthy TLS socket
+once and replenishes the pool asynchronously. A miss dials normally without
+waiting for speculative work. There is no multiplexing, reuse of an assigned
+socket, keepalive payload or automatic replay after assignment. The same TLS
+verification and optional session resumption settings apply to both paths.
+
+Idle sockets cost descriptors, TLS handshakes and server admission slots even
+without traffic. Expired sockets are replaced; repeated failures delay refills
+by 1–30 seconds. Start small and monitor the `preconnect_*` counters. Successful
+reloads discard idle and pending sockets without interrupting assigned tunnels;
+a rejected reload keeps the current pool. Run `python3 -B tests/preconnect.py
+./trojan` for local checks.
+
 ### TLS session resumption
 
 For TLS 1.3 resumption enable tickets on both peers, as in the example files:
@@ -298,7 +334,7 @@ resumption. If `session_ticket` is omitted or false, TLS 1.2 can still use
 session IDs, but TLS 1.3 uses full handshakes. OpenSSL may impose shorter
 lifetimes. No 0-RTT application data is sent.
 
-Each TCP tunnel or UDP association still opens a new TCP connection and sends
+Each TCP tunnel or UDP association still uses its own TCP connection and sends
 a new Trojan request. Only TLS handshake state is reused. The client keeps
 one reusable TLS 1.2 session or up to eight single-use TLS 1.3 tickets in
 memory per upstream configuration. TLS 1.3 tickets arrive after handshake

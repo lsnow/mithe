@@ -28,6 +28,7 @@ static int timeout_seconds(const config_t *cfg, conn_state_t state)
         case CONN_STATE_TROJAN_HEADER: return cfg->handshake_timeout;
         case CONN_STATE_UDP_TUNNEL: return cfg->udp_timeout;
         case CONN_STATE_PROXYING: return cfg->idle_timeout;
+        case CONN_STATE_PRECONNECTED: return cfg->preconnect_timeout;
         default: return 0;
     }
 }
@@ -62,7 +63,10 @@ static void print_stats(const server_context_t *ctx, int64_t uptime_ms)
             " dns_failed=%" PRIu64 " dns_timeouts=%" PRIu64 " dns_full=%" PRIu64
             " connect_failed=%" PRIu64 " connect_retries=%" PRIu64
             " fd_pauses=%" PRIu64 " udp_rejected=%" PRIu64
-            " reloads=%" PRIu64 " reload_failed=%" PRIu64 "\n",
+            " reloads=%" PRIu64 " reload_failed=%" PRIu64
+            " preconnect_ready=%u preconnect_pending=%u preconnect_hits=%" PRIu64
+            " preconnect_misses=%" PRIu64 " preconnect_expired=%" PRIu64
+            " preconnect_failed=%" PRIu64 "\n",
             ctx->active_connections, ctx->udp_sessions, ctx->accepted, ctx->rejected,
             ctx->timeouts, ctx->sweeps, ctx->upstream_bytes, ctx->downstream_bytes,
             ctx->udp_frames_in, ctx->udp_frames_out, uptime_ms / 1000,
@@ -71,7 +75,9 @@ static void print_stats(const server_context_t *ctx, int64_t uptime_ms)
             ctx->tls_offered, ctx->tls_resumed, ctx->tls_ok - ctx->tls_resumed, ctx->fallbacks,
             ctx->dns_queries, ctx->dns_hits, ctx->dns_failed, ctx->dns_timeouts, ctx->dns_full,
             ctx->connect_failed, ctx->connect_retries, ctx->fd_pauses, ctx->udp_rejected,
-            ctx->reloads, ctx->reload_failed);
+            ctx->reloads, ctx->reload_failed, ctx->preconnect.ready,
+            ctx->preconnect.count - ctx->preconnect.ready, ctx->preconnect.hits,
+            ctx->preconnect.misses, ctx->preconnect.expired, ctx->preconnect.failed);
 }
 
 int epoll_loop_init(server_context_t *ctx)
@@ -125,8 +131,8 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
 {
     /* Outbound endpoints inherit the generation of their inbound peer, even
      * when a SOCKS request or TLS handshake spans a successful reload. */
-    if (conn->inbound || conn->peer) {
-        conn->config = conn->inbound ? ctx->config : conn->peer->config;
+    if (conn->inbound || conn->peer || conn->preconnect_slot) {
+        conn->config = conn->peer ? conn->peer->config : ctx->config;
         conn->config->refs++;
     }
     if (conn->inbound) {
@@ -194,7 +200,9 @@ static void expire_connections(server_context_t *ctx, int64_t now)
         int seconds = timeout_seconds(conn->config, conn->state);
         int64_t deadline = conn->activity_ms + (int64_t)seconds * 1000;
         if (seconds && now >= deadline) {
-            ctx->timeouts++;
+            if (conn->state != CONN_STATE_PRECONNECTED) {
+                ctx->timeouts++;
+            }
             if (conn->state == CONN_STATE_RESOLVING) {
                 ctx->dns_timeouts++;
             }
@@ -229,10 +237,15 @@ int epoll_loop_run(server_context_t *ctx)
         if (ctx->running && ctx->reload_requested) {
             ctx->reload_requested = 0;
             if (config_reload(ctx) == 0) {
+                preconnect_reset(ctx);
+                release_retired(ctx);
                 next_stats = monotonic_ms() + (int64_t)ctx->config->stats_interval * 1000;
             }
         }
         int64_t before = monotonic_ms();
+        if (ctx->running == 1 && ctx->config->preconnect_size) {
+            preconnect_fill(ctx, before);
+        }
         bool periodic = ctx->config->stats_interval && before >= next_stats;
         if (ctx->stats_requested || periodic) {
             ctx->stats_requested = 0;
@@ -243,6 +256,7 @@ int epoll_loop_run(server_context_t *ctx)
         }
         if (!ctx->running && ctx->listener) {
             deadline = monotonic_ms() + (int64_t)ctx->config->shutdown_timeout * 1000;
+            preconnect_reset(ctx);
             connection_close(ctx->listener, ctx);
             release_retired(ctx);
         }

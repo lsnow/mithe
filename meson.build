@@ -53,6 +53,8 @@ if python.found() and find_program('openssl', required : false).found()
         args : ['-B', files('tests/reload.py')[0], trojan_exe])
     test('TLS session resumption', python,
         args : ['-B', files('tests/resumption.py')[0], trojan_exe])
+    test('Single-use TLS preconnections', python,
+        args : ['-B', files('tests/preconnect.py')[0], trojan_exe])
     loopback = files('tests/loopback.py')[0]
     test('TCP loopback', python, args : [loopback, trojan_exe])
     test('UDP loopback and framing', python, args : [loopback, trojan_exe, '--udp'])
