@@ -40,34 +40,9 @@ make
 sudo make install
 ```
 
-### Local release archives
-
 `VERSION` is the single version source for Make, Meson and `trojan -v`.
-Use a clean checkout with reviewed example files: the release script takes
-its inputs from the working tree, not from the latest Git commit. It needs
-Python 3.12+, GNU Make, `sha256sum`, and the loopback test dependencies below.
 
-```bash
-make release
-# Alternatively, on x86_64 with 32-bit GCC, libc, OpenSSL and kernel support:
-make release RELEASE_ARGS='--also-i686'
-cd "dist/$(cat VERSION)" && sha256sum -c SHA256SUMS
-```
-
-The release script packs an explicit list of source files (excluding local
-configuration, experimental pool sources and build outputs), unpacks it,
-then builds and runs the Make test suite for each requested target. It checks
-version and sample configuration from each unpacked binary archive. Existing
-output directories are not overwritten; pass `--output /new/path` in
-`RELEASE_ARGS` to choose another parent. `SOURCE_DATE_EPOCH` controls archive
-timestamps (default 0). Checksums detect corruption, not publisher identity.
-
-Distribute the matching `-src.tar.gz` alongside the binary archives. The
-binaries require compatible system libc and OpenSSL libraries; architecture
-alone does not guarantee compatibility with another Linux distribution.
-The service templates and installation rules are in the source archive.
-
-### Packaging and systemd (optional)
+### Installation and optional systemd integration
 
 Both build systems install `bin/trojan`, `bin/trojan-ctl` and `share/trojan/examples/` under the
 selected prefix. They never install live passwords, keys or `/etc` configuration.
@@ -200,8 +175,8 @@ The following additional counters help distinguish failure stages:
 
 The standalone C client uses the local socket below. It does not read proxy
 configuration files, passwords or keys. Build it alone with `make trojan-ctl`
-or `meson compile -C builddir trojan-ctl`. It is also included in normal builds
-and binary release archives. Enable `control_socket` on the instance first;
+or `meson compile -C builddir trojan-ctl`. It is also included in normal builds.
+Enable `control_socket` on the instance first;
 the default CLI path is `/run/trojan-c-client/control.sock`. Run as the service
 user or root. Use `-s` to select a different instance.
 
@@ -326,7 +301,6 @@ All three require a Bearer token. Reload requires an exact matching Origin,
 accepts no body and is never automatically retried. HTTP 200 carries the v1
 control reply: check `ok` for the actual result. HTTP 502 means communication
 failed; a reload may already have taken effect. There is no configuration editor.
-Standard binary archives omit the WebUI; the source archive includes it.
 
 ### Local management socket (Linux, optional)
 

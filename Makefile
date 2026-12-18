@@ -107,9 +107,6 @@ ifeq ($(WITH_SYSTEMD),1)
 	rm -f "$(DESTDIR)$(UNITDIR)/trojan-c@.service" "$(DESTDIR)$(SYSUSERSDIR)/trojan-c.conf"
 endif
 
-.PHONY: release test-install
-release:
-	python3 -B packaging/release.py $(RELEASE_ARGS)
-
+.PHONY: test-install
 test-install:
 	python3 tests/install.py
