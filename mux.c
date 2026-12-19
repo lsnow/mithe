@@ -19,8 +19,8 @@ const char *mux_config_error(const mux_config_t *mux, bool server)
     if (server ? mux->connections != 0 : (mux->connections < 1 || mux->connections > 16)) {
         return "mux.connections";
     }
-    if (mux->max_streams < 1 || mux->max_streams > 1024) return "mux.max_streams";
-    if (mux->stream_window < 16384 || mux->stream_window > MUX_STREAM_WINDOW_MAX) return "mux.stream_window";
+    if (mux->max_streams < 1 || mux->max_streams > MUX_STREAMS_MAX) return "mux.max_streams";
+    if (mux->stream_window < MUX_STREAM_WINDOW_MIN || mux->stream_window > MUX_STREAM_WINDOW_MAX) return "mux.stream_window";
     if (mux->connection_window < mux->stream_window || mux->connection_window > MUX_CONNECTION_WINDOW_MAX) {
         return "mux.connection_window (must cover at least one stream window and not exceed 16 MiB)";
     }

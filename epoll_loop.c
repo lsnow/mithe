@@ -183,7 +183,7 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
 {
     /* Outbound endpoints inherit the generation of their inbound peer, even
      * when a SOCKS request or TLS handshake spans a successful reload. */
-    if (conn->inbound || conn->peer || conn->preconnect_slot) {
+    if (conn->inbound || conn->peer || conn->preconnect_slot || conn->transport) {
         conn->config = conn->peer ? conn->peer->config : ctx->config;
         conn->config->refs++;
     }
@@ -369,6 +369,10 @@ int epoll_loop_run(server_context_t *ctx)
             }
             /* A ready socket must not win against an already expired dial. */
             if (conn->dial_deadline_ms && dial_expire(ctx, conn, monotonic_ms())) continue;
+            if (conn->state == CONN_STATE_TRANSPORT) {
+                ctx->driver->event(ctx, conn, events[i].events);
+                continue;
+            }
             if (conn->state == CONN_STATE_UDP_TUNNEL) {
                 udp_process(ctx, conn);
                 continue;
@@ -413,6 +417,7 @@ int epoll_loop_run(server_context_t *ctx)
         int64_t now = monotonic_ms();
         if (ctx->race_first) race_tick(ctx, now);
         if (now >= sweep) {
+            if (ctx->driver) ctx->driver->tick(ctx, now);
             if (ctx->dns_cached) resolver_expire(ctx, now);
             if (ctx->web_pid > 0) {
                 web_child_check(ctx);

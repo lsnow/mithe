@@ -235,7 +235,9 @@ static bool single_use(const SSL_SESSION *session)
 static int cache_session(SSL *ssl, SSL_SESSION *session)
 {
     config_t *cfg = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
-    if (cfg->cache_retired || (!cfg->ssl.session_ticket && single_use(session))) {
+    /* Dedicated transports override ALPN per socket. Never feed their
+     * tickets into the generation's standard Trojan session cache. */
+    if (SSL_get_app_data(ssl) || cfg->cache_retired || (!cfg->ssl.session_ticket && single_use(session))) {
         return 0;
     }
     long lifetime = SSL_SESSION_get_timeout(session);

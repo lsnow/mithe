@@ -134,6 +134,7 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         }
         latency_record(&ctx->monitor.tls, conn->tls_started_us);
         tls_record_handshake(ctx, conn->ssl);
+        if (ctx->driver && ctx->driver->tls_ready(ctx, conn)) return;
         conn->state = CONN_STATE_TROJAN_HEADER;
     }
     if (conn->state == CONN_STATE_TROJAN_HEADER) {

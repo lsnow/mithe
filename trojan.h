@@ -139,6 +139,7 @@ typedef enum {
     CONN_STATE_INIT,
     CONN_STATE_HANDSHAKING,
     CONN_STATE_PRECONNECTED,
+    CONN_STATE_TRANSPORT,
     CONN_STATE_SOCKS5_AUTH,
     CONN_STATE_SOCKS5_REQ,
     CONN_STATE_SOCKS5_UDP,
@@ -222,6 +223,7 @@ typedef struct connection {
     SSL *ssl;
     
     struct udp_session *udp;
+    mux_transport_t *transport; /* Owned by the optional transport driver. */
     struct connection *peer;
     
     char dest_addr[256];
@@ -257,6 +259,7 @@ typedef struct {
     struct resolver *resolver;
     struct dial *race_first, *race_last;
     struct control *control;
+    struct transport_driver *driver;
     pid_t web_pid;
     int64_t started_ms;
     monitor_t monitor;
@@ -301,6 +304,16 @@ typedef struct {
     volatile sig_atomic_t stats_requested;
     volatile sig_atomic_t running;
 } server_context_t;
+
+/* Optional TLS application protocol. The standard executable installs none.
+ * tls_ready returns true if the driver took ownership or rejected the peer. */
+typedef struct transport_driver {
+    bool (*client_tls)(SSL *);
+    bool (*tls_ready)(server_context_t *, connection_t *);
+    void (*event)(server_context_t *, connection_t *, uint32_t);
+    void (*tick)(server_context_t *, int64_t);
+    void (*detach)(server_context_t *, connection_t *);
+} transport_driver_t;
 
 /* Config functions */
 int config_load(const char *filename, config_t *config);

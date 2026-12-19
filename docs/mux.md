@@ -1,11 +1,11 @@
 # TCP multiplexing: design and boundaries
 
-**23.1 implements configuration, 23.2 the v1 codec and 23.3 the stream index.**
-`mux.enabled: true` still fails validation, startup and reload. Only the isolated
-`test-mux-frame` and `test-mux-stream` programs use the codec and stream code.
-The proxy sends no new bytes and allocates no mux transports or streams. The
-transport integration described below is planned, not a claim of compatibility
-with other implementations.
+**23.4 adds a physical TLS transport to the isolated test build.**
+`mux.enabled: true` still fails validation, startup and reload. The standard
+executable installs no transport driver and does not link the mux codec,
+stream index or TLS transport. Only `test-mux-transport` installs the driver,
+via its link-time fixture. It exercises the real event loop and TLS endpoints
+but cannot relay application traffic over mux. This is a private extension.
 
 ## Existing paths
 
@@ -126,7 +126,66 @@ rejected operations do not. Before dispatching events, call
 removed streams. `mux_streams_free` releases the index and all remaining queues.
 The caller owns sockets and must route any delayed callbacks by transport and ID.
 
-## Transport ownership and lifecycle (planned)
+## Physical transport (23.4)
+
+`mux_manager_install` attaches a registry to one event loop. On demand,
+`mux_manager_fill` reserves slots **before** starting asynchronous DNS and TCP.
+Pending and ready sockets share the `connections` limit. The client uses the
+normal dialer, address races and TLS policy. A candidate emitting a TFO
+ClientHello inherits the owner's transport selection. `mux_manager_pick`
+returns the least loaded ready transport in the current generation that still
+has stream capacity, or NULL. The server's existing `max_connections` limit
+also applies before authentication.
+
+The test server explicitly lists `trojan-mux/1` in `ssl.alpn`. Dedicated client
+sockets offer only this ALPN. Standard clients and single-use preconnections
+keep their configured ALPN and session cache; dedicated transports neither
+offer nor cache those sessions. The client requires certificate and hostname
+verification. Missing or mismatched ALPN aborts a dedicated client dial before
+sending any credential. Other server ALPN selections use the normal Trojan
+handler. Once mux is selected, errors never go to the HTTP fallback.
+
+### Negotiation inside TLS
+
+Settings are exactly 11 bytes, all integers unsigned and big-endian:
+`version:u8 (=1) | max_streams:u16 | stream_window:u32 | connection_window:u32`.
+Only these three limits are exchanged. The client and server independently
+validate the ranges and window relationship from the configuration table.
+
+1. Server sends its settings first. No application frames are accepted yet.
+2. Client sends the component-wise minima followed by the 56 lowercase ASCII
+   hex bytes of its first configured Trojan password digest. This is a bearer
+   credential, not a challenge response. It is never sent as TLS early data.
+3. Server compares against every configured digest with `CRYPTO_memcmp`,
+   rejects increases over its offer, and acknowledges with exactly the 11
+   accepted settings bytes. It does not echo the credential. Client requires
+   a byte-for-byte match. The stream index and decoder are allocated only
+   after this exchange. Failure closes the physical socket without retrying
+   in another protocol.
+
+The client's overall dial deadline includes this exchange. Both sides also
+bound the negotiation by `handshake_timeout` (10 seconds for this exchange
+when the setting is zero). Incomplete reads and writes preserve offsets;
+control writes have stable storage and only one can be pending. The decoder
+retains fragmented input; dispatch yields after 64 parsing steps and resumes
+on readiness or the next event-loop sweep.
+
+### Health and reclamation
+
+Each side independently schedules an eight-byte random PING challenge. A
+matching PONG is due within one interval. An unexpected, mismatched or late
+reply closes the transport. Zero disables local probes, not replies to peer
+probes. A pending PONG write has a 10-second deadline. Idle lifetime depends
+on stream occupancy, not heartbeat traffic. Empty draining transports close;
+new work cannot select draining or obsolete generations. The close hook
+removes the registry entry, releases streams, decoder and negotiation storage,
+and leaves FD/SSL retirement to `connection_close` and the epoll batch.
+
+The fixture handles PING, PONG and GOAWAY. Stream frames remain disabled until
+endpoint integration. Idle retirement does not automatically redial. Failure
+backoff, stream notifications and graceful draining are later stages.
+
+## Transport ownership and remaining integration contracts
 
 - One event loop owns all mutable state. Its client transport registry is
   scoped to one configuration generation. The server tracks each accepted

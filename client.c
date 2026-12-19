@@ -154,13 +154,15 @@ int client_handshake_step(connection_t *conn, server_context_t *ctx)
 {
     if (!conn->ssl) {
         conn->tls_started_us = monotonic_us();
-        if (setup_tls(conn) < 0) {
+        /* A deferred TFO candidate may create SSL before it wins the race. */
+        bool transport = (conn->race_owner ? conn->race_owner : conn)->transport != NULL;
+        if (setup_tls(conn) < 0 || (transport && !ctx->driver->client_tls(conn->ssl))) {
             ctx->tls_failed++;
             LOG_ERROR("Cannot initialize client TLS");
             connection_close(conn, ctx);
             return 0;
         }
-        if (tls_offer_session(conn->config, conn->ssl)) {
+        if (!transport && tls_offer_session(conn->config, conn->ssl)) {
             ctx->tls_offered++;
         }
     }
@@ -191,12 +193,17 @@ int client_handshake_step(connection_t *conn, server_context_t *ctx)
 static void handshake_complete(connection_t *conn, server_context_t *ctx)
 {
     if (conn->dial_deadline_ms && dial_expire(ctx, conn, monotonic_ms())) return;
-    dial_complete(ctx, conn);
+    /* Dedicated transports finish dialing only after application negotiation. */
+    if (!conn->transport) dial_complete(ctx, conn);
     if (conn->config->tcp.fast_open) {
         record_syn_data(ctx, conn->fd);
     }
     latency_record(&ctx->monitor.tls, conn->tls_started_us);
     tls_record_handshake(ctx, conn->ssl);
+    if (conn->transport) {
+        if (!ctx->driver->tls_ready(ctx, conn)) connection_close(conn, ctx);
+        return;
+    }
     if (conn->preconnect_slot) {
         preconnect_ready(ctx, conn);
         return;
