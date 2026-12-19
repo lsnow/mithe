@@ -518,6 +518,8 @@ SSL_CTX *tls_context_new(config_t *cfg)
             goto fail;
         }
     }
+    /* Release idle TLS record buffers between reads and writes. */
+    SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
     if (cfg->ssl.partial_write) {
         SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
     }

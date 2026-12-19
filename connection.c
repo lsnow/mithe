@@ -1,7 +1,6 @@
 #include "trojan.h"
 #include "udp.h"
 #include <stdlib.h>
-#include <stddef.h>
 #include <openssl/err.h>
 #include <unistd.h>
 #include <errno.h>
@@ -14,13 +13,11 @@
 
 connection_t *connection_new(int fd, conn_type_t type)
 {
-    connection_t *conn = malloc(sizeof(*conn));
+    connection_t *conn = calloc(1, sizeof(*conn));
     if (!conn) {
         return NULL;
     }
 
-    /* The payload is write-before-read. Do not fault in 16 KiB for idle sockets. */
-    memset(conn, 0, offsetof(connection_t, tx_buf.data));
     conn->fd = fd;
     conn->type = type;
     conn->state = CONN_STATE_INIT;
@@ -46,6 +43,7 @@ void connection_free(connection_t *conn)
         close(conn->fd);
     }
 
+    free(conn->tx_buf.data);
     config_release(conn->config);
     free(conn);
 }
@@ -114,9 +112,33 @@ static int finish_write(connection_t *dst)
     return 0;
 }
 
+/* One spare per event loop keeps the unblocked relay path allocation-free.
+ * Only the current owner may use the storage, including across SSL retries. */
+bool buffer_acquire(server_context_t *ctx, buffer_t *buf)
+{
+    if (!buf->data) {
+        buf->data = ctx->spare_buffer ? ctx->spare_buffer : malloc(MAX_BUFFER_SIZE);
+        ctx->spare_buffer = NULL;
+    }
+    return buf->data != NULL;
+}
+
+void buffer_recycle(server_context_t *ctx, buffer_t *buf)
+{
+    if (!buf->data || buffer_avail_read(buf)) {
+        return;
+    }
+    if (ctx->spare_buffer) {
+        free(buf->data);
+    } else {
+        ctx->spare_buffer = buf->data;
+    }
+    *buf = (buffer_t){0};
+}
+
 /* Drain one direction to EAGAIN. Never change a pending SSL_write buffer.
  * A writable event on dst resumes the paused read on src. */
-static int relay_direction(connection_t *src, connection_t *dst, server_context_t *ctx)
+static int relay_drain(connection_t *src, connection_t *dst, server_context_t *ctx)
 {
     buffer_t *out = &dst->tx_buf;
     bool drained = false;
@@ -153,6 +175,16 @@ static int relay_direction(connection_t *src, connection_t *dst, server_context_
             ctx->downstream_bytes += n;
         }
     }
+}
+
+static int relay_direction(connection_t *src, connection_t *dst, server_context_t *ctx)
+{
+    if (!buffer_acquire(ctx, &dst->tx_buf)) {
+        return -1;
+    }
+    int result = relay_drain(src, dst, ctx);
+    buffer_recycle(ctx, &dst->tx_buf);
+    return result;
 }
 
 void connection_relay(connection_t *conn, server_context_t *ctx, bool starting)

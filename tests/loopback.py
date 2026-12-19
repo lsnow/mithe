@@ -371,15 +371,23 @@ def certificate(directory):
 
 def check_backpressure(client, target):
     # Delay the receivers so each direction must resume after a blocked write.
-    data = os.urandom(8 * 1024 * 1024)
+    up, down = (os.urandom(8 * 1024 * 1024) for _ in range(2))
     with tunnel(client, target) as (sock, dest), ThreadPoolExecutor(max_workers=4) as pool:
-        writers = [pool.submit(s.sendall, data) for s in (sock, dest)]
+        writers = [pool.submit(sock.sendall, up), pool.submit(dest.sendall, down)]
         time.sleep(.1)
-        readers = [pool.submit(receive, s, len(data)) for s in (sock, dest)]
+        # Reuse the event loop's spare buffer while both pending writes are pinned.
+        with tunnel(client, target) as (other, peer):
+            for size in (1, 16384, 32769):
+                payload = os.urandom(size)
+                other.sendall(payload)
+                assert receive(peer, size) == payload
+                peer.sendall(payload)
+                assert receive(other, size) == payload
+        readers = [pool.submit(receive, sock, len(down)), pool.submit(receive, dest, len(up))]
         for task in writers:
             task.result(timeout=6)
-        for task in readers:
-            assert task.result(timeout=6) == data
+        assert readers[0].result(timeout=6) == down
+        assert readers[1].result(timeout=6) == up
 
 
 def read_stats(proc, log):

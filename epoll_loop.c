@@ -3,6 +3,10 @@
 #include <time.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <netinet/tcp.h>
 #include <errno.h>
 #include "trojan.h"
@@ -264,6 +268,10 @@ int epoll_loop_run(server_context_t *ctx)
     int64_t sweep = started + SWEEP_MS;
     int64_t next_stats = started + (int64_t)ctx->config->stats_interval * 1000;
     int64_t deadline = 0;
+#ifdef __GLIBC__
+    uint64_t trimmed_at = 0;
+    int64_t next_trim = 0, idle_since = 0;
+#endif
     while (ctx->running >= 0 && !ctx->listener_failed) {
         if (ctx->running && ctx->reload_requested) {
             ctx->reload_requested = 0;
@@ -377,6 +385,19 @@ int epoll_loop_run(server_context_t *ctx)
             sweep = now + SWEEP_MS;
         }
         release_retired(ctx);
+#ifdef __GLIBC__
+        /* Return free heap pages after bursts, never on a busy dispatch path. */
+        if (ctx->active_connections) {
+            idle_since = 0;
+        } else if (!idle_since) {
+            idle_since = now;
+        } else if (nfds == 0 && now - idle_since >= 1000 && now >= next_trim &&
+                   ctx->accepted - trimmed_at >= 256) {
+            malloc_trim(0);
+            trimmed_at = ctx->accepted;
+            next_trim = now + 30000;
+        }
+#endif
     }
     return ctx->listener_failed ? -1 : 0;
 }
@@ -388,6 +409,8 @@ void epoll_loop_cleanup(server_context_t *ctx)
         connection_close(ctx->connections, ctx);
     }
     release_retired(ctx);
+    free(ctx->spare_buffer);
+    ctx->spare_buffer = NULL;
     resolver_cleanup(ctx);
     if (ctx->listen_fd >= 0) {
         close(ctx->listen_fd);

@@ -62,12 +62,13 @@ static uint16_t fallback_port(const config_t *cfg, SSL *ssl)
 static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
 {
     buffer_t *in = &conn->tx_buf;
-    if (buffer_read_from_ssl(in, conn->ssl, NULL) < 0) {
+    if (!buffer_acquire(ctx, in) || buffer_read_from_ssl(in, conn->ssl, NULL) < 0) {
         connection_close(conn, ctx);
         return;
     }
     size_t avail = buffer_avail_read(in);
     if (!avail) {
+        buffer_recycle(ctx, in);
         return;
     }
     size_t consumed = 0;
@@ -98,11 +99,12 @@ static void handle_trojan_header(connection_t *conn, server_context_t *ctx)
     }
     dest->peer = conn;
     conn->peer = dest;
-    memcpy(buffer_write_ptr(&dest->tx_buf), buffer_read_ptr(in) + consumed, avail - consumed);
-    buffer_advance_write(&dest->tx_buf, avail - consumed);
-    ctx->upstream_bytes += avail - consumed;
-    buffer_advance_read(in, avail);
-    buffer_compact(in);
+    /* Transfer ownership of pipelined bytes without copying the payload. */
+    buffer_advance_read(in, consumed);
+    ctx->upstream_bytes += buffer_avail_read(in);
+    dest->tx_buf = *in;
+    *in = (buffer_t){0};
+    buffer_recycle(ctx, &dest->tx_buf);
     conn->state = CONN_STATE_INIT; /* Only the outgoing fd completes connect(). */
     dial_start(ctx, dest, addr, port);
 }

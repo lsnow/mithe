@@ -153,11 +153,11 @@ typedef enum {
     CONN_TYPE_SERVER
 } conn_type_t;
 
-/* One buffer per endpoint: handshake input, then outgoing relay data. */
+/* Storage is pinned only for handshake data and pending writes. */
 typedef struct {
     size_t read_pos;
     size_t write_pos;
-    uint8_t data[MAX_BUFFER_SIZE];
+    uint8_t *data;
 } buffer_t;
 
 static inline size_t buffer_avail_read(const buffer_t *buf)
@@ -233,6 +233,7 @@ typedef struct {
     config_t *config;
     connection_t *connections;
     connection_t *retired;
+    uint8_t *spare_buffer;
     struct resolver *resolver;
     struct control *control;
     pid_t web_pid;
@@ -406,6 +407,8 @@ void server_cleanup_expired_sessions(void);
 /* Buffer I/O functions */
 /* Reads return bytes, 0 for would-block, BUFFER_EOF for clean EOF, -1 on error. */
 #define BUFFER_EOF (-2)
+bool buffer_acquire(server_context_t *ctx, buffer_t *buf);
+void buffer_recycle(server_context_t *ctx, buffer_t *buf);
 int buffer_read_from_socket(buffer_t *buf, int fd, size_t limit, bool *drained);
 int buffer_write_to_socket(buffer_t *buf, int fd);
 int buffer_read_from_ssl(buffer_t *buf, SSL *ssl, bool *drained);

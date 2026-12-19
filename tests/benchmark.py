@@ -109,9 +109,11 @@ def main():
     parser.add_argument('--samples', type=int, default=2000)
     parser.add_argument('--mib', type=int, default=128)
     parser.add_argument('--soak', type=int, default=0, help='additional echo load in seconds')
+    parser.add_argument('--cycles', type=int, default=1, help='repeat on the same two processes')
+    parser.add_argument('--settle', type=int, default=0, help='idle seconds before measuring released RSS')
     args = parser.parse_args()
-    if min(args.samples, args.mib, args.connections) < 1 or args.soak < 0:
-        parser.error('counts must be positive and soak must be nonnegative')
+    if min(args.samples, args.mib, args.connections, args.cycles) < 1 or min(args.soak, args.settle) < 0:
+        parser.error('counts must be positive and durations must be nonnegative')
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
         directory = Path(tmp)
         cert, key = certificate(directory)
@@ -121,8 +123,13 @@ def main():
         binary = Path(args.binary).resolve()
         with proxy(directory, 'server', dict(cert=cert, key=key), binary=binary) as (server, sp):
             with proxy(directory, 'client', dict(cert=cert, sni='localhost'), server, binary=binary) as (client, cp):
-                result = measure(args, listener, client, (cp, sp))
-        print(json.dumps(result))
+                for cycle in range(1, args.cycles + 1):
+                    result = measure(args, listener, client, (cp, sp))
+                    if args.settle:
+                        time.sleep(args.settle)
+                    result['cycle'] = cycle
+                    result['released_rss_kib'] = [rss_kib(p) for p in (cp, sp)]
+                    print(json.dumps(result), flush=True)
 
 
 if __name__ == '__main__':

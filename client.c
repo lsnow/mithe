@@ -58,12 +58,13 @@ void client_handle_accept(server_context_t *ctx)
 static void handle_socks5_auth(connection_t *conn, server_context_t *ctx)
 {
     buffer_t *in = &conn->tx_buf;
-    if (buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT, NULL) < 0) {
+    if (!buffer_acquire(ctx, in) || buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT, NULL) < 0) {
         connection_close(conn, ctx);
         return;
     }
     uint8_t *data = buffer_read_ptr(in);
     if (buffer_avail_read(in) < 2 || buffer_avail_read(in) < 2u + data[1]) {
+        buffer_recycle(ctx, in);
         return;
     }
     bool ok = data[0] == 5 && memchr(data + 2, 0, data[1]);
@@ -107,7 +108,7 @@ static void start_tunnel(connection_t *conn, server_context_t *ctx);
 static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
 {
     buffer_t *in = &conn->tx_buf;
-    if (buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT, NULL) < 0) {
+    if (!buffer_acquire(ctx, in) || buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT, NULL) < 0) {
         connection_close(conn, ctx);
         return;
     }
@@ -116,6 +117,7 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
     int result = socks5_parse_request(buffer_read_ptr(in), buffer_avail_read(in), conn->dest_addr,
                                       &conn->dest_port, &consumed, &cmd);
     if (result > 0) {
+        buffer_recycle(ctx, in);
         return;
     }
     if (result < 0) {
@@ -203,6 +205,10 @@ static void start_tunnel(connection_t *conn, server_context_t *ctx)
 {
     connection_t *local = conn->peer;
     bool udp = local->state == CONN_STATE_SOCKS5_UDP;
+    if (!buffer_acquire(ctx, &conn->tx_buf)) {
+        connection_close(conn, ctx);
+        return;
+    }
     int len = trojan_build_header(buffer_write_ptr(&conn->tx_buf), conn->config->password_hashes[0],
                                   local->dest_addr, local->dest_port,
                                   udp ? SOCKS5_CMD_UDP_ASSOCIATE : SOCKS5_CMD_CONNECT);
@@ -263,6 +269,8 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         if ((events & (EPOLLRDHUP | EPOLLIN)) ||
             buffer_write_to_socket(&conn->tx_buf, conn->fd) < 0) {
             connection_close(conn, ctx);
+        } else {
+            buffer_recycle(ctx, &conn->tx_buf);
         }
         return;
     }

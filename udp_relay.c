@@ -90,7 +90,7 @@ int udp_start(server_context_t *ctx, connection_t *tls)
         s->used = buffer_avail_read(&tls->tx_buf);
         memcpy(s->input, buffer_read_ptr(&tls->tx_buf), s->used);
         buffer_advance_read(&tls->tx_buf, s->used);
-        buffer_compact(&tls->tx_buf);
+        buffer_recycle(ctx, &tls->tx_buf);
         return 0;
     }
 
@@ -112,11 +112,17 @@ int udp_start(server_context_t *ctx, connection_t *tls)
     }
     set_port(&s->client, control->dest_port);
     s->pinned = control->dest_port != 0;
+    if (!buffer_acquire(ctx, &control->tx_buf)) {
+        return -1;
+    }
+    buffer_compact(&control->tx_buf);
     uint8_t *reply = buffer_write_ptr(&control->tx_buf);
     reply[0] = 5;
     reply[1] = reply[2] = 0;
     buffer_advance_write(&control->tx_buf, 3 + udp_address(reply + 3, &local));
-    return buffer_write_to_socket(&control->tx_buf, control->fd) < 0 ? -1 : 0;
+    int result = buffer_write_to_socket(&control->tx_buf, control->fd);
+    buffer_recycle(ctx, &control->tx_buf);
+    return result < 0 ? -1 : 0;
 }
 
 /* Accept replies only from endpoints used by this association. */
@@ -307,6 +313,7 @@ void udp_process(server_context_t *ctx, connection_t *tls)
         if (buffer_avail_read(&tls->tx_buf)) {
             return;
         }
+        buffer_recycle(ctx, &tls->tx_buf);
     }
     if (read_tunnel(ctx, tls) < 0 || drain_datagrams(ctx, tls) < 0) {
         connection_close(tls, ctx);
