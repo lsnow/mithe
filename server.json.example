@@ -19,7 +19,14 @@
     "dns_cache_size": 256,
     "dns_negative_ttl": 5,
     "log_level": 1,
-    "pool_size": 3,
+    "mux": {
+        "enabled": false,
+        "max_streams": 128,
+        "stream_window": 65536,
+        "connection_window": 1048576,
+        "idle_timeout": 60,
+        "keepalive_interval": 30
+    },
     "ssl": {
         "min_version": "1.2",
         "cert": "/path/to/certificate.crt",

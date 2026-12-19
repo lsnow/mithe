@@ -215,6 +215,29 @@ static int read_tcp(sjson_node *obj, config_t *cfg)
     return 0;
 }
 
+static int read_mux(sjson_node *obj, config_t *cfg)
+{
+    if (obj->tag != SJSON_OBJECT) return invalid("mux");
+    sjson_node *node;
+    sjson_foreach(node, obj) {
+        if (sjson_find_member(obj, node->key) != node) return invalid("duplicate mux key");
+        FLAG(cfg->mux, enabled)
+        if (!strcmp(node->key, "connections") && cfg->run_type == RUN_SERVER) {
+            return invalid("mux.connections (client only)");
+        }
+        /* Check JSON types and conversion here. mux.c owns the policy limits. */
+        NUMBER(cfg->mux, connections, 0, INT_MAX)
+        NUMBER(cfg->mux, max_streams, 0, INT_MAX)
+        NUMBER(cfg->mux, stream_window, 0, INT_MAX)
+        NUMBER(cfg->mux, connection_window, 0, INT_MAX)
+        NUMBER(cfg->mux, idle_timeout, 0, INT_MAX)
+        NUMBER(cfg->mux, keepalive_interval, 0, INT_MAX)
+        return invalid("unknown mux option");
+    }
+    const char *error = mux_config_error(&cfg->mux, cfg->run_type == RUN_SERVER);
+    return error ? invalid(error) : 0;
+}
+
 static int parse_config(sjson_node *root, config_t *cfg)
 {
     if (!root || root->tag != SJSON_OBJECT) {
@@ -230,6 +253,7 @@ static int parse_config(sjson_node *root, config_t *cfg)
         .run_type = server ? RUN_SERVER : RUN_CLIENT,
         .local_port = server ? 443 : 1080, .remote_port = 443, .target_port = 80,
         .log_level = LOG_INFO, .pool_size = 3, .preconnect_timeout = 5,
+        .mux = mux_config_defaults(server),
         .dns_timeout = 5, .dns_workers = 2, .dns_cache_ttl = 60, .dns_cache_size = 256,
         .dns_negative_ttl = 5,
         .dial_timeout = 15, .connect_timeout = 10,
@@ -265,6 +289,10 @@ static int parse_config(sjson_node *root, config_t *cfg)
         }
         if (!strcmp(node->key, "ssl")) {
             if (read_ssl(node, cfg)) return -1;
+            continue;
+        }
+        if (!strcmp(node->key, "mux")) {
+            if (read_mux(node, cfg)) return -1;
             continue;
         }
         if (!strcmp(node->key, "tcp")) {

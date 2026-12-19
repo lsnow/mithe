@@ -68,6 +68,8 @@ Set `dns_workers` to the number of DNS threads per process (1–16, default 2). 
 
 Both modes share a per-process DNS cache between TCP and UDP. Set `dns_cache_size` (default 256, maximum 4096) and `dns_cache_ttl` (default 60 seconds). Setting either to `0` disables caching. `dns_negative_ttl` caches missing names for 5 seconds by default; set it to `0` to disable only negative caching. Reloading clears the cache.
 
+Leave `mux` omitted or `mux.enabled` set to `false`. This build validates the reserved settings but does not support multiplexed traffic. `preconnect_size` still controls single-use TLS preconnections; legacy `pool_size` does not enable either feature.
+
 ### Check and run
 
 Run the commands for your role. The `-t` option checks the configuration and local TLS files without starting the proxy.

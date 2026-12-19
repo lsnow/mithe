@@ -9,6 +9,7 @@
 #include <openssl/ssl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include "mux.h"
 
 #define MAX_BUFFER_SIZE 16384
 #define MAX_EVENTS 1024
@@ -31,9 +32,8 @@
     X(0x009e, suite_009e) X(0x009f, suite_009f) \
     X(0xcca8, suite_cca8) X(0xcca9, suite_cca9) X(0xccaa, suite_ccaa)
 
-/* Simple connection pool */
+/* Retained only for compatibility with legacy pool_size configurations. */
 #define MAX_POOL_SIZE 3
-#define MIXING_WINDOW_US 50000  /* 50ms mixing window */
 
 typedef enum {
     LOG_ALL = 0,
@@ -81,6 +81,8 @@ typedef struct {
     char control_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
     int preconnect_size;
     int preconnect_timeout;
+    mux_config_t mux;
+    int pool_size; /* Legacy prototype only; never enables mux or preconnect. */
 
     /* Published generations are owned only by the event loop and its endpoints. */
     SSL_CTX *tls;
@@ -92,9 +94,6 @@ typedef struct {
     unsigned session_count;
     bool cache_retired;
 
-    /* Connection pool config: enabled when pool_size > 1 */
-    int pool_size;  /* Default: 3, set to 1 to disable pool */
-    
     struct {
         bool verify;
         bool verify_hostname;
@@ -303,33 +302,6 @@ typedef struct {
     volatile sig_atomic_t running;
 } server_context_t;
 
-/* Simple pool connection */
-typedef struct pool_conn {
-    int fd;
-    SSL *ssl;
-    bool connected;
-    time_t last_used;
-} pool_conn_t;
-
-/* Packet queue entry for out-of-order reassembly */
-typedef struct packet_entry {
-    uint32_t seq_num;
-    uint8_t *data;
-    size_t len;
-    struct packet_entry *next;
-} packet_entry_t;
-
-/* Simple session for server side */
-typedef struct simple_session {
-    uint32_t session_id;
-    int client_fd;
-    int target_fd;
-    uint32_t seq_expected;
-    packet_entry_t *packet_queue;  /* Out-of-order packets */
-    time_t created;
-    struct simple_session *next;
-} simple_session_t;
-
 /* Config functions */
 int config_load(const char *filename, config_t *config);
 void config_release(config_t *cfg);
@@ -420,7 +392,7 @@ int create_listening_socket(server_context_t *ctx);
 void record_syn_data(server_context_t *ctx, int fd);
 int client_handshake_step(connection_t *conn, server_context_t *ctx);
 
-/* Client functions with pool */
+/* Single-use client TLS preconnections */
 void preconnect_fill(server_context_t *ctx, int64_t now);
 void preconnect_reset(server_context_t *ctx);
 void preconnect_closed(server_context_t *ctx, connection_t *conn);
@@ -431,20 +403,11 @@ connection_t *preconnect_take(server_context_t *ctx, config_t *cfg);
 int client_init(server_context_t *ctx);
 void client_handle_accept(server_context_t *ctx);
 void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events);
-int client_init_pool(server_context_t *ctx);
-int client_pool_send(server_context_t *ctx, connection_t *conn, const uint8_t *data, size_t len);
-void client_pool_flush(server_context_t *ctx);
-void client_pool_cleanup(server_context_t *ctx);
-void client_pool_maintain(void);
-bool client_is_pool_connection(connection_t *conn);
-int client_pool_get_epoll_fd(int idx);
 
-/* Server functions with session */
+/* Server functions */
 int server_init(server_context_t *ctx);
 void server_handle_accept(server_context_t *ctx);
 void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events);
-simple_session_t *server_find_or_create_session(uint32_t session_id, int client_fd);
-void server_cleanup_expired_sessions(void);
 
 /* Buffer I/O functions */
 /* Reads return bytes, 0 for would-block, BUFFER_EOF for clean EOF, -1 on error. */

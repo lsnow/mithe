@@ -57,15 +57,28 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 
 -include $(OBJS:.o=.d) $(OBJDIR)/ctl.d $(OBJDIR)/control_client.d $(OBJDIR)/web.d $(OBJDIR)/web_auth.d
 
+-include $(OBJDIR)/mux_frame.d $(OBJDIR)/tests/mux_frame.d
+-include $(OBJDIR)/mux_stream.d $(OBJDIR)/tests/mux_stream.d
+
+$(OBJDIR)/tests/mux_frame.o $(OBJDIR)/tests/mux_stream.o: private CPPFLAGS += -I.
+$(OBJDIR)/test-mux-stream: $(OBJDIR)/mux.o $(OBJDIR)/mux_frame.o $(OBJDIR)/mux_stream.o $(OBJDIR)/tests/mux_stream.o
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=malloc,--wrap=calloc $^ -o $@
+
+$(OBJDIR)/test-mux-frame: $(OBJDIR)/mux_frame.o $(OBJDIR)/tests/mux_frame.o
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $^ -o $@
+
 $(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
 
 $(OBJDIR)/test-tfo: $(OBJS) $(OBJDIR)/tests/mock_tfo.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=setsockopt,--wrap=connect $(OBJS) $(OBJDIR)/tests/mock_tfo.o -o $@ $(LDLIBS)
 
-test: all $(OBJDIR)/test-dns $(OBJDIR)/test-tfo $(if $(filter 1,$(WITH_WEB)),test-web)
+test: all $(OBJDIR)/test-mux-frame $(OBJDIR)/test-mux-stream $(OBJDIR)/test-dns $(OBJDIR)/test-tfo $(if $(filter 1,$(WITH_WEB)),test-web)
+	$(OBJDIR)/test-mux-frame
+	$(OBJDIR)/test-mux-stream
 	./$(TARGET) -t -c client.json.example
 	python3 -B tests/security.py ./$(TARGET)
+	python3 -B tests/mux_config.py ./$(TARGET)
 	python3 -B tests/tls_policy.py ./$(TARGET)
 	python3 -B tests/chain.py ./$(TARGET)
 	python3 -B tests/reload.py ./$(TARGET)

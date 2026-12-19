@@ -52,6 +52,15 @@ ctl_exe = executable('trojan-ctl', 'ctl.c', 'control_client.c',
     install_dir : get_option('bindir')
 )
 
+mux_frame_test = executable('test-mux-frame', 'mux_frame.c', 'tests/mux_frame.c',
+    include_directories : inc_dirs, pie : true, c_args : c_args, link_args : link_args)
+test('Mux v1 frame codec and fragmented input', mux_frame_test)
+
+mux_stream_test = executable('test-mux-stream', 'mux.c', 'mux_frame.c', 'mux_stream.c', 'tests/mux_stream.c',
+    include_directories : inc_dirs, pie : true, c_args : c_args,
+    link_args : link_args + ['-Wl,--wrap=malloc,--wrap=calloc'])
+test('Mux stream states, independent queues and reclamation', mux_stream_test)
+
 test('client config', trojan_exe, args : ['-t', '-c', files('client.json.example')[0]])
 python = find_program('python3', required : get_option('web'))
 if get_option('web')
@@ -68,6 +77,8 @@ endif
 if python.found() and find_program('openssl', required : false).found()
     test('Config, TLS and resource limits', python,
         args : ['-B', files('tests/security.py')[0], trojan_exe])
+    test('Reserved mux configuration and standard traffic isolation', python,
+        args : ['-B', files('tests/mux_config.py')[0], trojan_exe])
     test('TLS policy, certificate dates and negotiation', python,
         args : ['-B', files('tests/tls_policy.py')[0], trojan_exe] +
             (openssl_dep.version().version_compare('>=3.0') ? ['--require-groups'] : []))
