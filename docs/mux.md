@@ -1,7 +1,8 @@
 # TCP multiplexing: design and boundaries
 
-**23.8.7 delivers RX data directly and reuses bounded queue storage in the isolated build.**
-See [23.8.1 profiling](mux-profile.md) for the local benchmark and hotspot measurements.
+**23.8.8 compares the original and optimized isolated builds with standard TCP and preconnect.**
+See the [cross-build results](mux-compare.md) for throughput, latency and resource trade-offs,
+and [profiling](mux-profile.md) for individual changes and hotspot measurements.
 
 `mux.enabled: true` still fails validation, startup and reload. The standard
 executable installs no transport driver and does not link the mux codec,
