@@ -1,0 +1,44 @@
+#ifndef MUX_ENDPOINT_H
+#define MUX_ENDPOINT_H
+
+#include "mux_transport.h"
+#include "mux_frame.h"
+#include <sys/queue.h>
+
+/* Per-transport endpoints share one pinned output slot and one TLS writer. */
+typedef struct {
+    TAILQ_HEAD(, mux_endpoint) endpoints;
+    connection_t *owner;
+    size_t count;
+    size_t *targets; /* Server only: event-loop-wide target reservation count. */
+    uint32_t last_id, writing_id;
+    mux_frame_type_t writing_type;
+    size_t writing_length;
+    uint8_t *output;
+    bool wake_writer;
+} mux_endpoints_t;
+
+typedef struct mux_endpoint {
+    TAILQ_ENTRY(mux_endpoint) link;
+    mux_endpoints_t *pool;
+    connection_t *local;
+    uint32_t id;
+    int64_t deadline;
+    size_t request;
+    uint8_t error;
+    bool opened, confirmed, readable;
+} endpoint_t;
+
+void mux_client_bind(server_context_t *ctx, mux_endpoints_t *pool, connection_t *local, size_t request);
+/* OPEN has already passed frame validation and ID admission. Zero means the
+ * endpoint owns the response, including synchronous dial failure. */
+uint8_t mux_server_open(server_context_t *ctx, mux_endpoints_t *pool, const mux_frame_t *frame);
+void mux_server_failed(server_context_t *ctx, connection_t *target);
+void mux_endpoint_clear(server_context_t *ctx, mux_endpoints_t *pool);
+connection_t *mux_endpoint_event(server_context_t *ctx, connection_t *local, uint32_t events);
+void mux_endpoint_expire(server_context_t *ctx, mux_endpoints_t *pool, int64_t now);
+bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mux_frame_t *frame, int64_t now);
+size_t mux_endpoint_output(server_context_t *ctx, mux_endpoints_t *pool, int64_t now);
+void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, int64_t now);
+
+#endif

@@ -225,7 +225,8 @@ def check_many():
             eof(local)
 
 
-with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIENT='1'):
+def main(tmp):
+    global work, tls, server
     work = Path(tmp)
     cert, key = certificate(work)
     tls = dict(cert=cert, sni='localhost', alpn=['http/1.1'])
@@ -243,3 +244,8 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
             proxy(work, 'client', tls, upstream) as (port, _):
         udp_roundtrip(port, HOST, socket.AF_INET)
     print('Mux client: admission, 100 streams, 2 MiB both ways, half-close, errors, timeout and standard UDP OK')
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIENT='1'):
+        main(tmp)

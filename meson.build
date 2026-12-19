@@ -79,7 +79,8 @@ if python.found() and find_program('openssl', required : false).found()
         args : ['-B', files('tests/security.py')[0], trojan_exe])
     test('Reserved mux configuration and standard traffic isolation', python,
         args : ['-B', files('tests/mux_config.py')[0], trojan_exe])
-    mux_transport_test = executable('test-mux-transport', 'mux_frame.c', 'mux_stream.c', 'mux_transport.c', 'mux_client.c',
+    mux_transport_test = executable('test-mux-transport', 'mux_frame.c', 'mux_stream.c', 'mux_transport.c',
+        'mux_endpoint.c', 'mux_server.c',
         'tests/mux_transport.c', 'tests/mock_dns.c', objects : trojan_exe.extract_all_objects(recursive : true),
         include_directories : inc_dirs, pie : true, c_args : c_args,
         link_args : link_args + ['-Wl,--wrap=epoll_loop_run,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join'],
@@ -88,6 +89,8 @@ if python.found() and find_program('openssl', required : false).found()
         args : ['-B', files('tests/mux_transport.py')[0], mux_transport_test], timeout : 60)
     test('Mux client SOCKS admission, forwarding and independent shutdown', python,
         args : ['-B', files('tests/mux_client.py')[0], mux_transport_test], timeout : 60)
+    test('Mux server target dialing, limits and end-to-end forwarding', python,
+        args : ['-B', files('tests/mux_server.py')[0], mux_transport_test], timeout : 60)
     test('TLS policy, certificate dates and negotiation', python,
         args : ['-B', files('tests/tls_policy.py')[0], trojan_exe] +
             (openssl_dep.version().version_compare('>=3.0') ? ['--require-groups'] : []))

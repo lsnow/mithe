@@ -63,6 +63,7 @@ void connection_close(connection_t *conn, server_context_t *ctx)
         ctx->monitor.dial_active--;
         conn->dial_started_us = 0;
     }
+    if (conn->endpoint && conn->type == CONN_TYPE_SERVER) ctx->driver->target_failed(ctx, conn);
     if (conn->transport) ctx->driver->detach(ctx, conn);
     if (conn->preconnect_slot) {
         preconnect_closed(ctx, conn);

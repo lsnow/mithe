@@ -1,29 +1,19 @@
-#include "mux_client.h"
+#include "mux_endpoint.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 
-#define CLIENT_CHUNK 4096
+#define ENDPOINT_CHUNK 4096
 
-typedef struct mux_endpoint {
-    TAILQ_ENTRY(mux_endpoint) link;
-    mux_client_t *client;
-    connection_t *local;
-    uint32_t id;
-    int64_t deadline;
-    size_t request;
-    bool opened, confirmed, readable;
-} endpoint_t;
-
-static mux_streams_t *streams(mux_client_t *client)
+static mux_streams_t *streams(mux_endpoints_t *pool)
 {
-    return mux_transport_streams(client->owner->transport);
+    return mux_transport_streams(pool->owner->transport);
 }
 
-static endpoint_t *find(mux_client_t *client, uint32_t id)
+static endpoint_t *find(mux_endpoints_t *pool, uint32_t id)
 {
     endpoint_t *ep;
-    TAILQ_FOREACH(ep, &client->endpoints, link) {
+    TAILQ_FOREACH(ep, &pool->endpoints, link) {
         if (ep->id == id) return ep;
     }
     return NULL;
@@ -37,38 +27,42 @@ static void failure(server_context_t *ctx, connection_t *local, uint8_t code)
     connection_close(local, ctx);
 }
 
-/* Keep a bounded tombstone until RESET has its own pinned wire image.
+/* Keep a bounded tombstone until RESET or OPEN_ERROR has a pinned wire image.
  * No queued output borrows endpoint memory, even on a partial SSL write. */
 static void finish(server_context_t *ctx, endpoint_t *ep, uint8_t code, bool reset)
 {
-    mux_client_t *client = ep->client;
+    mux_endpoints_t *pool = ep->pool;
     if (ep->local) {
         connection_t *local = ep->local;
         local->endpoint = NULL;
         ep->local = NULL;
         if (ep->confirmed) ctx->monitor.tcp_active--;
-        if (!ep->confirmed && code) failure(ctx, local, code);
+        if (pool->targets) {
+            (*pool->targets)--;
+            connection_close(local, ctx);
+        } else if (!ep->confirmed && code) failure(ctx, local, code);
         else connection_close(local, ctx);
     }
     if (ep->id) {
-        mux_stream_reset(streams(client), ep->id);
+        mux_stream_reset(streams(pool), ep->id);
         if (reset) {
-            client->reset_pending = true;
+            if (pool->targets && !ep->confirmed && !ep->opened) ep->error = code ? code : 1;
+            pool->wake_writer = true;
             return;
         }
     }
-    TAILQ_REMOVE(&client->endpoints, ep, link);
-    client->count--;
+    TAILQ_REMOVE(&pool->endpoints, ep, link);
+    pool->count--;
     free(ep);
 }
 
-void mux_client_clear(server_context_t *ctx, mux_client_t *client)
+void mux_endpoint_clear(server_context_t *ctx, mux_endpoints_t *pool)
 {
-    while (client->count) finish(ctx, TAILQ_FIRST(&client->endpoints), 1, false);
-    free(client->output);
+    while (pool->count) finish(ctx, TAILQ_FIRST(&pool->endpoints), 1, false);
+    free(pool->output);
 }
 
-void mux_client_bind(server_context_t *ctx, mux_client_t *client, connection_t *local, size_t request)
+void mux_client_bind(server_context_t *ctx, mux_endpoints_t *client, connection_t *local, size_t request)
 {
     endpoint_t *ep = client ? calloc(1, sizeof(*ep)) : NULL;
     if (!ep) {
@@ -76,7 +70,7 @@ void mux_client_bind(server_context_t *ctx, mux_client_t *client, connection_t *
         return;
     }
     ep->local = local;
-    ep->client = client;
+    ep->pool = client;
     ep->request = request;
     ep->readable = true;
     if (local->config->dial_timeout) ep->deadline = monotonic_ms() + (int64_t)local->config->dial_timeout * 1000;
@@ -88,7 +82,7 @@ void mux_client_bind(server_context_t *ctx, mux_client_t *client, connection_t *
 
 static void committed(server_context_t *ctx, endpoint_t *ep, mux_direction_t dir, int64_t now)
 {
-    if (mux_stream_fin_done(streams(ep->client), ep->id, dir, now) == MUX_STREAM_CLOSED) {
+    if (mux_stream_fin_done(streams(ep->pool), ep->id, dir, now) == MUX_STREAM_CLOSED) {
         finish(ctx, ep, 0, false);
     }
 }
@@ -103,7 +97,7 @@ static void flush(server_context_t *ctx, endpoint_t *ep, int64_t now)
         if (buffer_avail_read(reply)) return;
         buffer_recycle(ctx, reply);
     }
-    mux_streams_t *set = streams(ep->client);
+    mux_streams_t *set = streams(ep->pool);
     const uint8_t *data;
     size_t size;
     while ((size = mux_stream_peek(set, ep->id, MUX_RX, &data))) {
@@ -112,7 +106,8 @@ static void flush(server_context_t *ctx, endpoint_t *ep, int64_t now)
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (n <= 0) goto error;
         mux_stream_consume(set, ep->id, MUX_RX, (size_t)n, now);
-        ctx->downstream_bytes += (size_t)n;
+        if (ep->pool->targets) ctx->upstream_bytes += (size_t)n;
+        else ctx->downstream_bytes += (size_t)n;
     }
     if (mux_stream_fin_ready(set, ep->id, MUX_RX)) {
         if (shutdown(local->fd, SHUT_WR) < 0 && errno != ENOTCONN) goto error;
@@ -123,10 +118,15 @@ error:
     finish(ctx, ep, 0, true);
 }
 
-connection_t *mux_client_event(server_context_t *ctx, connection_t *local, uint32_t events)
+connection_t *mux_endpoint_event(server_context_t *ctx, connection_t *local, uint32_t events)
 {
     endpoint_t *ep = local->endpoint;
-    connection_t *owner = ep->client->owner;
+    connection_t *owner = ep->pool->owner;
+    /* Only the dial winner reaches this point, after SO_ERROR was checked. */
+    if (local->state == CONN_STATE_CONNECTING) {
+        local->state = CONN_STATE_TRANSPORT;
+        ep->readable = true;
+    }
     if (events & EPOLLERR) finish(ctx, ep, 0, true);
     else {
         if (events & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLHUP)) ep->readable = true;
@@ -135,36 +135,41 @@ connection_t *mux_client_event(server_context_t *ctx, connection_t *local, uint3
     return owner;
 }
 
-void mux_client_expire(server_context_t *ctx, mux_client_t *client, int64_t now)
+void mux_endpoint_expire(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
 {
-    if (!client->count) return;
+    if (!pool->count) return;
     endpoint_t *ep, *next;
-    for (ep = TAILQ_FIRST(&client->endpoints); ep; ep = next) {
+    for (ep = pool->targets ? NULL : TAILQ_FIRST(&pool->endpoints); ep; ep = next) {
         next = TAILQ_NEXT(ep, link);
         if (ep->local && !ep->confirmed && ep->deadline && now >= ep->deadline) {
             finish(ctx, ep, 6, true);
         }
     }
-    mux_streams_t *set = streams(client);
+    mux_streams_t *set = streams(pool);
     uint32_t id;
     while (set && (id = mux_stream_expire_one(set, now))) {
-        ep = find(client, id);
-        if (ep) finish(ctx, ep, 6, true);
+        ep = find(pool, id);
+        if (!ep) continue;
+        /* The stream timer and total target dial timer can fire together.
+         * Preserve the ordinary dialer's timeout accounting and cleanup. */
+        if (pool->targets && ep->local && dial_expire(ctx, ep->local, now)) continue;
+        finish(ctx, ep, 6, true);
     }
 }
 
-bool mux_client_receive(server_context_t *ctx, mux_client_t *client, const mux_frame_t *frame, int64_t now)
+bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mux_frame_t *frame, int64_t now)
 {
     uint32_t id = frame->stream_id;
-    if (!id || id > client->last_id || frame->type == MUX_OPEN || frame->type == MUX_WINDOW_UPDATE) return false;
-    endpoint_t *ep = find(client, id);
+    if (!id || id > pool->last_id || frame->type == MUX_OPEN || frame->type == MUX_WINDOW_UPDATE) return false;
+    endpoint_t *ep = find(pool, id);
     if (!ep || !ep->local) return true; /* A late reply can cross a local RESET. */
-    mux_streams_t *set = streams(client);
+    mux_streams_t *set = streams(pool);
     if (frame->type == MUX_RESET) {
         finish(ctx, ep, 1, false);
         return true;
     }
     if (!ep->confirmed) {
+        if (pool->targets) goto error;
         if (frame->type == MUX_OPEN_ERROR) {
             finish(ctx, ep, frame->payload[0], false);
             return true;
@@ -189,21 +194,33 @@ error:
     return true;
 }
 
-static size_t encode(mux_client_t *client, const mux_frame_t *frame)
+static size_t encode(mux_endpoints_t *pool, const mux_frame_t *frame)
 {
-    client->writing_id = frame->stream_id;
-    client->writing_type = frame->type;
-    client->writing_length = frame->length;
-    return mux_frame_encode(client->output, MUX_FRAME_MAX, frame);
+    pool->writing_id = frame->stream_id;
+    pool->writing_type = frame->type;
+    pool->writing_length = frame->length;
+    return mux_frame_encode(pool->output, MUX_FRAME_MAX, frame);
 }
 
 /* Pull at most one chunk when TLS has a free output slot. The socket's
  * readable bit remains set until EAGAIN, including across an ET pause. */
 static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
 {
-    mux_client_t *client = ep->client;
-    mux_streams_t *set = streams(client);
+    mux_endpoints_t *pool = ep->pool;
+    mux_streams_t *set = streams(pool);
     mux_frame_t f = {MUX_RESET, ep->id, NULL, 0};
+    if (ep->error) {
+        f = (mux_frame_t){MUX_OPEN_ERROR, ep->id, &ep->error, 1};
+        size_t size = encode(pool, &f);
+        finish(ctx, ep, 0, false);
+        return size;
+    }
+    if (pool->targets && ep->local && !ep->confirmed) {
+        if (ep->local->state != CONN_STATE_TRANSPORT) return 0;
+        f.type = MUX_OPEN_OK;
+        ep->opened = true;
+        return encode(pool, &f);
+    }
     if (!ep->id) {
         if (mux_stream_create(set, now, &ep->id) != MUX_STREAM_OK) {
             finish(ctx, ep, 1, false);
@@ -211,10 +228,10 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
         }
         buffer_t *in = &ep->local->tx_buf;
         f = (mux_frame_t){MUX_OPEN, ep->id, buffer_read_ptr(in) + 3, ep->request - 3};
-        size_t size = encode(client, &f);
+        size_t size = encode(pool, &f);
         if (!size) finish(ctx, ep, 8, false);
         else {
-            client->last_id = ep->id;
+            pool->last_id = ep->id;
             buffer_advance_read(in, ep->request);
         }
         return size;
@@ -223,9 +240,9 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
         if (!ep->confirmed || !ep->readable || ep->local->read_eof) return 0;
         f.length = mux_stream_peek(set, ep->id, MUX_TX, &f.payload);
         if (!f.length) {
-            uint8_t *buf = client->output + MUX_HEADER_SIZE;
+            uint8_t *buf = pool->output + MUX_HEADER_SIZE;
             ssize_t n;
-            do n = recv(ep->local->fd, buf, CLIENT_CHUNK, 0); while (n < 0 && errno == EINTR);
+            do n = recv(ep->local->fd, buf, ENDPOINT_CHUNK, 0); while (n < 0 && errno == EINTR);
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 ep->readable = false;
                 return 0;
@@ -240,36 +257,44 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
             }
         }
         f.type = f.length ? MUX_DATA : MUX_FIN;
-        return encode(client, &f);
+        return encode(pool, &f);
     }
 error:
     finish(ctx, ep, 0, false);
-    return encode(client, &f);
+    return encode(pool, &f);
 }
 
-size_t mux_client_output(server_context_t *ctx, mux_client_t *client, int64_t now)
+size_t mux_endpoint_output(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
 {
-    size_t count = client->count;
-    client->reset_pending = false;
+    size_t count = pool->count;
+    pool->wake_writer = false;
     while (count--) {
-        endpoint_t *ep = TAILQ_FIRST(&client->endpoints);
-        TAILQ_REMOVE(&client->endpoints, ep, link);
-        TAILQ_INSERT_TAIL(&client->endpoints, ep, link);
+        endpoint_t *ep = TAILQ_FIRST(&pool->endpoints);
+        TAILQ_REMOVE(&pool->endpoints, ep, link);
+        TAILQ_INSERT_TAIL(&pool->endpoints, ep, link);
         size_t n = prepare(ctx, ep, now);
         if (n) return n;
     }
     return 0;
 }
 
-void mux_client_written(server_context_t *ctx, mux_client_t *client, int64_t now)
+void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
 {
-    endpoint_t *ep = find(client, client->writing_id);
+    endpoint_t *ep = find(pool, pool->writing_id);
     if (!ep || !ep->local) return;
-    if (client->writing_type == MUX_OPEN) ep->opened = true;
-    if (client->writing_type == MUX_FIN) {
+    if (pool->writing_type == MUX_OPEN) ep->opened = true;
+    if (pool->writing_type == MUX_OPEN_OK) {
+        if (mux_stream_confirm(streams(pool), ep->id, now) != MUX_STREAM_OK) {
+            finish(ctx, ep, 0, true);
+            return;
+        }
+        ep->confirmed = true;
+        ctx->monitor.tcp_active++;
+    } else if (pool->writing_type == MUX_FIN) {
         committed(ctx, ep, MUX_TX, now);
-    } else if (client->writing_type == MUX_DATA) {
-        mux_stream_consume(streams(client), ep->id, MUX_TX, client->writing_length, now);
-        ctx->upstream_bytes += client->writing_length;
+    } else if (pool->writing_type == MUX_DATA) {
+        mux_stream_consume(streams(pool), ep->id, MUX_TX, pool->writing_length, now);
+        if (pool->targets) ctx->downstream_bytes += pool->writing_length;
+        else ctx->upstream_bytes += pool->writing_length;
     }
 }

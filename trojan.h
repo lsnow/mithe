@@ -315,6 +315,7 @@ typedef struct transport_driver {
     void (*event)(server_context_t *, connection_t *, uint32_t);
     void (*tick)(server_context_t *, int64_t);
     void (*detach)(server_context_t *, connection_t *);
+    void (*target_failed)(server_context_t *, connection_t *);
 } transport_driver_t;
 
 /* Config functions */

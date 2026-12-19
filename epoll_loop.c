@@ -183,7 +183,7 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
 {
     /* Outbound endpoints inherit the generation of their inbound peer, even
      * when a SOCKS request or TLS handshake spans a successful reload. */
-    if (conn->inbound || conn->peer || conn->preconnect_slot || conn->transport) {
+    if (conn->inbound || conn->peer || conn->preconnect_slot || conn->transport || conn->endpoint) {
         conn->config = conn->peer ? conn->peer->config : ctx->config;
         conn->config->refs++;
     }
@@ -401,6 +401,10 @@ int epoll_loop_run(server_context_t *ctx)
                     if (!conn) continue;
                 }
                 dial_connected(ctx, conn);
+                if (conn->endpoint) {
+                    ctx->driver->event(ctx, conn, events[i].events);
+                    continue;
+                }
             }
             if (conn == ctx->listener) {
                 if (ctx->running != 1 || ctx->accept_resume_ms) {

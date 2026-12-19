@@ -1,12 +1,11 @@
 # TCP multiplexing: design and boundaries
 
-**23.5 connects the SOCKS5 client to the isolated mux TLS transport.**
+**23.6 connects the isolated mux server to real TCP targets.**
 `mux.enabled: true` still fails validation, startup and reload. The standard
 executable installs no transport driver and does not link the mux codec,
 stream index or TLS transport. Only `test-mux-transport` installs the driver,
-via its link-time fixture. The test client exchanges stream frames with a
-scripted TLS peer. A forwarding mux server is not yet available. This is a
-private extension.
+via its link-time fixture. Tests exercise both C peers as well as scripted
+TLS peers. This is a private extension, not standard Trojan multiplexing.
 
 ## Existing paths
 
@@ -211,6 +210,37 @@ endpoint. A physical failure closes all attached sockets without replay.
 `tests/mux_client.py` uses a scripted peer to check wire bytes, delayed and
 out-of-order acknowledgments, failure isolation, concurrent streams, bulk
 transfer and both shutdown orders. It is not an end-to-end mux server test.
+
+## Server endpoints (23.6)
+
+Only an authenticated transport can process OPEN. The decoder validates the
+exact destination length, domain bytes and port before `mux_server.c` copies
+the address. The server consumes the stream ID even on refusal. A duplicate
+or decreasing ID is a transport error. Capacity failure instead returns
+OPEN_ERROR and leaves the other streams intact. A draining or superseded
+transport cannot start a new target dial.
+
+Each OPEN reserves a slot before submitting DNS. In addition to its normal
+inbound socket limit, the server uses `max_connections` as a separate ceiling
+on mux target endpoints across all transports in the event loop. This counts
+resolving, connecting and connected targets; a dual-stack race is one logical
+target with at most two candidate sockets. The negotiated `max_streams` also
+bounds pending responses on each transport. A refusal needs only the pinned
+control slot, not another endpoint allocation.
+
+The normal resolver and dialer own DNS coalescing, cache hits, address retries,
+Happy Eyeballs and deadlines. Only the winning TCP socket can trigger OPEN_OK.
+The server confirms the stream after writing OPEN_OK, before forwarding target
+data. DNS failure returns code 4, total dial expiry 6 and general failure 1.
+The dial failure hook schedules a reply without re-entering TLS. RESET during
+DNS or TCP setup cancels just that endpoint. Transport retirement detaches all
+its endpoints and cancels their pending work before releasing the stream index.
+
+`mux_endpoint.c` shares the bounded forwarding queues, event dispatch and
+half-close handling between both roles. `tests/mux_server.py` checks the
+server wire contract and runs a real SOCKS client → C mux client → C mux
+server → TCP target path. Remote credit updates and slow-consumer scheduling
+remain for 23.7; these tests do not make the extension production-ready.
 
 ## Transport ownership and remaining integration contracts
 
