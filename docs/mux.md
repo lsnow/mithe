@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.8.5 schedules ready endpoints and indexes stream IDs in the isolated build.**
+**23.8.6 batches ready endpoint frames into bounded TLS writes in the isolated build.**
 See [23.8.1 profiling](mux-profile.md) for the local benchmark and hotspot measurements.
 
 `mux.enabled: true` still fails validation, startup and reload. The standard
@@ -169,7 +169,7 @@ The client's overall dial deadline includes this exchange. Both sides also
 bound the negotiation by `handshake_timeout` (10 seconds for this exchange
 when the setting is zero). Incomplete reads and writes preserve offsets;
 control writes have stable storage and only one can be pending. The decoder
-retains fragmented input; dispatch yields after 64 parsing steps and resumes
+retains fragmented input; dispatch yields after 64 input/output steps and resumes
 on readiness or the next event-loop sweep.
 
 ### Health and reclamation
@@ -280,6 +280,26 @@ and endpoint metadata have additional costs. `tests/mux_flow.py` covers exact
 credit boundaries, rotation, stalled readers in both directions, reset
 accounting and budget reuse.
 
+## Batched TLS writes (23.8.6)
+
+The writer collects up to 16 already-ready endpoint frames in the existing
+16 KiB plaintext buffer, including headers. It does not wait for more data or
+add a timer. Stop when the ready queue empties, the per-pump budget runs out,
+the last stream ID is reached, or another base DATA turn plus its header
+would not fit. Each frame consumes one budget unit, not one per TLS write.
+DATA still takes at most one turn per stream per batch. Both levels of
+WINDOW_UPDATE can share a write. Negotiation, direct OPEN refusals, heartbeat
+and GOAWAY keep their separate control path and never overwrite a pending batch.
+
+Descriptors hold only ID, type, payload length and end offset. Each successful
+`SSL_write` advances a byte offset. Commit only complete frames in order,
+including OPEN_OK, DATA accounting and FIN. A partial header or payload stays
+pinned, and WANT_READ/WANT_WRITE retries use the unchanged suffix. A retired
+endpoint is skipped on completion. Credit reservation still happens once at
+encode time. No new frames are appended during retry, and the batch retains
+one write deadline. A batch is not a new wire format: TLS can split it across
+records and the receiver continues to decode frames incrementally.
+
 ## Ready endpoints and ID lookup (23.8.5)
 
 Each transport keeps its own endpoint index, separate from the stream state
@@ -316,13 +336,12 @@ Use the previous endpoint frame's actual length, not the requested read size.
 A short DATA frame below 4096 or an intervening endpoint control frame
 returns the next turn to 4096. Idle siblings do not prevent growth. Streams
 alternating under contention each keep the base quantum. This uses existing
-completed-write metadata, not an additional scan or timer.
+encoded-frame metadata, not an additional scan or timer.
 
 Both credit balances cap every read. When a larger quantum would leave
 1–4095 bytes of credit, leave 4096 instead to avoid a tiny trailing frame.
-Never wait for a full quantum: forward a short read immediately. The pinned
-frame, control scheduling, zero-credit FIN handling and batch frame count are
-unchanged. The 4096-byte RX allocation block is independent of this policy.
+Never wait for a full quantum: forward a short read immediately. The
+4096-byte RX allocation block is independent of this policy.
 
 ## Direct DATA transmission (23.8.3)
 
@@ -332,7 +351,7 @@ back to the same buffer. Now `mux_frame_encode` validates the frame and writes
 only the header when the payload is already in place. Pipelined SOCKS bytes
 still need one copy from the handshake buffer. RX still uses queued blocks.
 
-The pump owns one pending frame and its TLS offset. A successful encode
+The pump owns one pending batch and its TLS offset. A successful encode
 reserves both credits once; retries reuse the same bytes, even if an endpoint
 is retired. No next DATA or FIN can overtake that frame. Local reads and
 completed writes refresh the stream timer via `mux_stream_tx_progress`.
@@ -394,7 +413,7 @@ transports may coexist, including overlap during reload or GOAWAY. Existing
 stream idle deadlines still apply. Process shutdown additionally imposes the
 configured `shutdown_timeout`; a second termination signal forces exit.
 
-The writer finishes any pinned frame before sending GOAWAY and sends TLS
+The writer finishes any pinned batch before sending GOAWAY and sends TLS
 close_notify after the final stream retires. Readable data can accompany
 RDHUP. A remote FIN stops stream grants. After GOAWAY and the final remote
 FIN, stop emitting aggregate grants and new probes: the peer may already be

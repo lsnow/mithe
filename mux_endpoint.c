@@ -318,10 +318,14 @@ error:
 
 static size_t encode(mux_endpoints_t *pool, const mux_frame_t *frame)
 {
-    pool->writing_id = frame->stream_id;
-    pool->writing_type = frame->type;
-    pool->writing_length = frame->length;
-    return mux_frame_encode(pool->output, MUX_FRAME_MAX, frame);
+    size_t size = mux_frame_encode(pool->output + pool->used, MUX_FRAME_MAX - pool->used, frame);
+    if (!size) return 0;
+    pool->used += size;
+    pool->batch[pool->frames++] = (mux_write_t){frame->stream_id, frame->type,
+                                               (uint16_t)frame->length, (uint16_t)pool->used};
+    pool->last_data_id = frame->type == MUX_DATA ? frame->stream_id : 0;
+    pool->last_data_length = frame->length;
+    return size;
 }
 
 /* The transport serializes reads and writes, so while an encoded grant is
@@ -370,16 +374,14 @@ static int pull(server_context_t *ctx, endpoint_t *ep, uint8_t *buf, size_t room
     return (int)n;
 }
 
-/* The pump calls prepare only after the previous frame has finished. Its
- * metadata tells us whether the same stream won another round without an
- * intervening endpoint frame. No extra scan or per-stream history needed. */
+/* Only consecutive DATA turns for the same ID can grow the quantum. */
 static size_t data_room(const mux_endpoints_t *pool, const endpoint_t *ep)
 {
     size_t room = ep->credit.send < pool->credit.send ? ep->credit.send : pool->credit.send;
     size_t quantum = BASE_QUANTUM;
-    if (pool->writing_type == MUX_DATA && pool->writing_id == ep->id) {
-        if (pool->writing_length >= 2 * BASE_QUANTUM) quantum = MUX_PAYLOAD_MAX;
-        else if (pool->writing_length >= BASE_QUANTUM) quantum = 2 * BASE_QUANTUM;
+    if (pool->last_data_id == ep->id) {
+        if (pool->last_data_length >= 2 * BASE_QUANTUM) quantum = MUX_PAYLOAD_MAX;
+        else if (pool->last_data_length >= BASE_QUANTUM) quantum = 2 * BASE_QUANTUM;
     }
     if (room <= quantum) return room;
     /* Avoid leaving a tiny tail (e.g. eight bytes at a 16 KiB boundary). */
@@ -434,7 +436,9 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
         }
         if (!ep->readable || ep->local->read_eof) return 0;
         ep->prefer_data = false;
-        uint8_t *buf = pool->output + MUX_HEADER_SIZE;
+        size_t capacity = MUX_PAYLOAD_MAX - pool->used;
+        if (room > capacity) room = capacity;
+        uint8_t *buf = pool->output + pool->used + MUX_HEADER_SIZE;
         int n = pull(ctx, ep, buf, room);
         if (!n) {
             size_t size = due ? grant(pool, &ep->credit, ep->id) : 0;
@@ -463,7 +467,7 @@ error:
     return encode(pool, &f);
 }
 
-size_t mux_endpoint_output(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
+static size_t next_frame(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
 {
     /* A draining peer that sent its last FIN can already be in TLS
      * shutdown. Local RX progress must not emit useless grants after it. */
@@ -482,13 +486,27 @@ size_t mux_endpoint_output(server_context_t *ctx, mux_endpoints_t *pool, int64_t
     return 0;
 }
 
-void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
+/* Never wait for more work. Leave room for at least one normal turn (also
+ * covers the longest OPEN) before popping another ready endpoint. */
+size_t mux_endpoint_output(server_context_t *ctx, mux_endpoints_t *pool, int64_t now, unsigned *budget)
 {
-    if (pool->writing_type == MUX_WINDOW_UPDATE) return;
-    endpoint_t *ep = find(pool, pool->writing_id);
+    pool->used = pool->frames = pool->completed = 0;
+    while (*budget && pool->frames < MUX_BATCH_FRAMES &&
+           MUX_FRAME_MAX - pool->used >= MUX_HEADER_SIZE + BASE_QUANTUM) {
+        if (!next_frame(ctx, pool, now)) break;
+        (*budget)--;
+        if (pool->last_id == UINT32_MAX || TAILQ_EMPTY(&pool->ready)) break;
+    }
+    return pool->used;
+}
+
+static void written(server_context_t *ctx, mux_endpoints_t *pool, const mux_write_t *frame, int64_t now)
+{
+    if (frame->type == MUX_WINDOW_UPDATE) return;
+    endpoint_t *ep = find(pool, frame->id);
     if (!ep || !ep->local) return;
-    if (pool->writing_type == MUX_OPEN) ep->opened = true;
-    if (pool->writing_type == MUX_OPEN_OK) {
+    if (frame->type == MUX_OPEN) ep->opened = true;
+    if (frame->type == MUX_OPEN_OK) {
         if (mux_stream_confirm(streams(pool), ep->id, now) != MUX_STREAM_OK) {
             finish(ctx, ep, 0, true);
             return;
@@ -497,12 +515,20 @@ void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, int64_t 
         ep->credit = mux_credit_new(pool->stream_window, 0);
         mux_endpoint_schedule(ep);
         ctx->monitor.tcp_active++;
-    } else if (pool->writing_type == MUX_FIN) {
+    } else if (frame->type == MUX_FIN) {
         committed(ctx, ep, MUX_TX, now);
-    } else if (pool->writing_type == MUX_DATA) {
+    } else if (frame->type == MUX_DATA) {
         mux_stream_tx_progress(streams(pool), ep->id, now);
         mux_endpoint_schedule(ep);
-        if (pool->targets) ctx->downstream_bytes += pool->writing_length;
-        else ctx->upstream_bytes += pool->writing_length;
+        if (pool->targets) ctx->downstream_bytes += frame->length;
+        else ctx->upstream_bytes += frame->length;
+    }
+}
+
+void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, size_t offset, int64_t now)
+{
+    /* A short SSL write may end anywhere, including inside a frame header. */
+    while (pool->completed < pool->frames && pool->batch[pool->completed].end <= offset) {
+        written(ctx, pool, &pool->batch[pool->completed++], now);
     }
 }

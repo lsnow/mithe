@@ -142,6 +142,41 @@ def check_rotation():
         assert {read(peer) for _ in sockets} == {(FIN, i, b'') for i in range(1, 5)}
 
 
+def check_batch(fragment):
+    # Park twenty writers behind one aggregate gate so readiness does not
+    # depend on how epoll grouped their socket events. Keep the request and
+    # early data within one SOCKS read. Each encoded DATA frame is 257 B.
+    env = {'TEST_MUX_FRAGMENT': '1'} if fragment else {}
+    with patch.dict(os.environ, env), client(limit=21) as (port, srv), request(port) as first, \
+            accept(srv, 21, window=WINDOW, total=WINDOW) as peer, ExitStack() as stack:
+        open_stream(peer, 1, first)
+        first.sendall(b'x' * WINDOW)
+        payload(peer, 1, b'x' * WINDOW)
+        expected = bytearray()
+        sockets = []
+        for sid in range(2, 22):
+            data = bytes([sid]) * 249
+            sock = stack.enter_context(request(port, early=data))
+            sockets.append(sock)
+            open_stream(peer, sid, sock)
+            expected.extend(frame(DATA, sid, data))
+        quiet(peer)
+        peer.sendall(update(0, 20 * 249))
+        # SSLSocket.recv returns at most one TLS record. Verify both the
+        # 16-frame cap and byte-exact resumption in the middle of a header.
+        head = peer.recv(16384)
+        assert len(head) == (517 if fragment else 16 * 257), len(head)
+        assert head + receive(peer, len(expected) - len(head)) == expected
+        quiet(peer)
+        for sock in sockets:
+            sock.shutdown(socket.SHUT_WR)
+        assert {read(peer) for _ in sockets} == {(FIN, sid, b'') for sid in range(2, 22)}
+        peer.sendall(frame(RESET, 1) + b''.join(frame(FIN, sid) for sid in range(2, 22)))
+        for sock in sockets:
+            eof(sock)
+        eof(first)
+
+
 def check_parked():
     with session() as (port, first, peer), request(port) as second, request(port) as third:
         open_stream(peer, 2, second)
@@ -203,7 +238,8 @@ def check_consumption():
         quiet(peer)
         peer.sendall(frame(DATA, 1, b'y'))
         assert receive(local, 1) == b'y'
-        assert {read(peer), read(peer)} == {(UPDATE, sid, struct.pack('!I', 8192)) for sid in (0, 1)}
+        # Both credit levels became due together and share one TLS record.
+        assert peer.recv(16384) == update(0, 8192) + update(1, 8192)
         quiet(peer)
 
 
@@ -367,6 +403,8 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     check_gates()
     check_quantum()
     check_rotation()
+    check_batch(False)
+    check_batch(True)
     check_parked()
     check_updates()
     check_consumption()
@@ -375,4 +413,4 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     check_slow()
     check_slow(2 << 20)
     check_budget()
-    print('Mux flow: independent credits, adaptive quanta, rotation, reset accounting, slow consumers and budget OK')
+    print('Mux flow: credits, adaptive quanta, rotation, TLS batches, partial writes, reset, slow consumers and budget OK')

@@ -371,13 +371,11 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
             int n = transfer(t, true, out + t->offset, t->pending - t->offset);
             if (n <= 0) return n == 0;
             t->offset += (size_t)n;
+            if (t->stream_write) mux_endpoint_written(ctx, &t->pool, t->offset, now);
             if (t->offset < t->pending) continue;
             t->offset = t->pending = 0;
             t->write_deadline = 0;
-            if (t->stream_write) {
-                mux_endpoint_written(ctx, &t->pool, now);
-                t->stream_write = false;
-            }
+            t->stream_write = false;
         }
         if (t->phase == READY && t->pool.last_id == UINT32_MAX) drain(ctx, t, true);
         if (t->goaway_pending && !t->read_wants_write) {
@@ -404,12 +402,11 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
             (try_output || read_blocked) && !t->read_wants_write) {
             if (!t->pool.output) t->pool.output = malloc(MUX_FRAME_MAX);
             if (!t->pool.output) return false;
-            t->pending = mux_endpoint_output(ctx, &t->pool, now);
+            t->pending = mux_endpoint_output(ctx, &t->pool, now, &budget);
             try_output = false;
             if (t->pending) {
                 t->stream_write = true;
                 t->write_deadline = now + 10000;
-                budget--;
                 continue;
             }
         }

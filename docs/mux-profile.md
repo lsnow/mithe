@@ -271,3 +271,30 @@ in `mux_endpoint_output`. Server `mux_endpoint_receive` fell from 11.47%
 to 0.64%. These are symbol self shares, not elapsed time: inlining and the
 unattributed share (16–32%) vary. This workload does not measure fairness
 among 1000 simultaneous bulk senders or worst-case hash collisions.
+
+## Batched endpoint writes (23.8.6)
+
+Compare `d4e6cfc` with bounded batches, Make Release on isolated loopback.
+Four rounds in AB, BA, BA, AB order, default windows and two physical
+transports. CPU is the median combined event-loop time per MiB or echo.
+
+| Workload | Before | Batched | CPU µs/unit before → after |
+| --- | ---: | ---: | ---: |
+| 1 stream, 512 MiB upload | 378.88 MiB/s | 383.11 MiB/s | 3556 → 3469 |
+| 1 stream, 512 MiB download | 372.91 MiB/s | 396.06 MiB/s | 3648 → 3419 |
+| 1 stream, 5000 echoes | 12581/s | 12239/s | 54.13 → 54.76 |
+| 1000 streams, one uploading 128 MiB | 353.72 MiB/s | 389.06 MiB/s | 3753 → 3458 |
+
+The benefit depends on simultaneous readiness. In the `check_batch` workload
+in `tests/mux_flow.py`, releasing aggregate credit for 20 parked writers
+produced 20 in-place DATA frames of 257 bytes each. Separate counter snapshots
+showed 20 → 2 TLS writes for the same 5140 plaintext bytes. The test also
+limits TLS fragments to 517 bytes, splitting the third header after three
+bytes, and checks the entire stream and subsequent FINs. This is a synchronized
+burst, not the expected reduction for independent requests.
+
+In separate `--tool counts --amount 64` upload runs, the receiver sent
+3065 grants in 3065 TLS calls before, and 2998 in 1516 calls after. DATA from
+the single sender still used one write per frame. For 4000 sequential echoes
+each side made 4014 TLS writes in both versions. No coalescing timer was used;
+the echo throughput median fell 2.7%, with overlapping samples.

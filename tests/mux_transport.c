@@ -55,6 +55,9 @@ static void observe(server_context_t *ctx, int64_t now)
 
 int __wrap_epoll_loop_run(server_context_t *ctx)
 {
+    /* Force real OpenSSL partial writes across the 257-byte DATA frames
+     * in the batching test, including a split inside the next header. */
+    if (getenv("TEST_MUX_FRAGMENT") && !SSL_CTX_set_max_send_fragment(ctx->ssl_ctx, 517)) abort();
     if (!mux_manager_install(ctx) || mux_manager_install(ctx)) abort();
     real_tick = ctx->driver->tick;
     ctx->driver->tick = observe;
