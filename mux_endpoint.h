@@ -3,13 +3,15 @@
 
 #include "mux_transport.h"
 #include "mux_frame.h"
+#include "mux_flow.h"
 #include <sys/queue.h>
 
 /* Per-transport endpoints share one pinned output slot and one TLS writer. */
 typedef struct {
     TAILQ_HEAD(, mux_endpoint) endpoints;
     connection_t *owner;
-    size_t count;
+    size_t count, stream_window;
+    mux_credit_t credit;
     size_t *targets; /* Server only: event-loop-wide target reservation count. */
     uint32_t last_id, writing_id;
     mux_frame_type_t writing_type;
@@ -24,9 +26,10 @@ typedef struct mux_endpoint {
     connection_t *local;
     uint32_t id;
     int64_t deadline;
-    size_t request;
+    size_t request, early;
+    mux_credit_t credit;
     uint8_t error;
-    bool opened, confirmed, readable;
+    bool opened, confirmed, readable, paused, prefer_data;
 } endpoint_t;
 
 void mux_client_bind(server_context_t *ctx, mux_endpoints_t *pool, connection_t *local, size_t request);

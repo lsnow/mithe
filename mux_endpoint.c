@@ -1,4 +1,5 @@
 #include "mux_endpoint.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
@@ -36,6 +37,9 @@ static void finish(server_context_t *ctx, endpoint_t *ep, uint8_t code, bool res
         connection_t *local = ep->local;
         local->endpoint = NULL;
         ep->local = NULL;
+        /* Discarded RX bytes no longer occupy the connection window. Never
+         * refund TX here: the peer must account for crossed DATA/RESET. */
+        pool->credit.returned += mux_credit_buffered(&ep->credit);
         if (ep->confirmed) ctx->monitor.tcp_active--;
         if (pool->targets) {
             (*pool->targets)--;
@@ -95,7 +99,7 @@ static void flush(server_context_t *ctx, endpoint_t *ep, int64_t now)
     if (buffer_avail_read(reply)) {
         if (buffer_write_to_socket(reply, local->fd) < 0) goto error;
         if (buffer_avail_read(reply)) return;
-        buffer_recycle(ctx, reply);
+        if (!ep->early) buffer_recycle(ctx, reply);
     }
     mux_streams_t *set = streams(ep->pool);
     const uint8_t *data;
@@ -106,6 +110,8 @@ static void flush(server_context_t *ctx, endpoint_t *ep, int64_t now)
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (n <= 0) goto error;
         mux_stream_consume(set, ep->id, MUX_RX, (size_t)n, now);
+        ep->credit.returned += (size_t)n;
+        ep->pool->credit.returned += (size_t)n;
         if (ep->pool->targets) ctx->upstream_bytes += (size_t)n;
         else ctx->downstream_bytes += (size_t)n;
     }
@@ -160,8 +166,25 @@ void mux_endpoint_expire(server_context_t *ctx, mux_endpoints_t *pool, int64_t n
 bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mux_frame_t *frame, int64_t now)
 {
     uint32_t id = frame->stream_id;
-    if (!id || id > pool->last_id || frame->type == MUX_OPEN || frame->type == MUX_WINDOW_UPDATE) return false;
+    uint32_t delta = 0;
+    if (frame->type == MUX_WINDOW_UPDATE) {
+        memcpy(&delta, frame->payload, sizeof(delta));
+        delta = ntohl(delta);
+        if (!id) return mux_credit_update(&pool->credit, delta);
+    }
+    if (!id || id > pool->last_id || frame->type == MUX_OPEN) return false;
     endpoint_t *ep = find(pool, id);
+    if (frame->type == MUX_DATA) {
+        /* Charge the aggregate even for late frames crossing a RESET. */
+        if (frame->length > pool->credit.receive) return false;
+        pool->credit.receive -= frame->length;
+        if (!ep || !ep->local || frame->length > ep->credit.receive) {
+            pool->credit.returned += frame->length;
+            if (ep && ep->local) goto error;
+            return true;
+        }
+        ep->credit.receive -= frame->length;
+    }
     if (!ep || !ep->local) return true; /* A late reply can cross a local RESET. */
     mux_streams_t *set = streams(pool);
     if (frame->type == MUX_RESET) {
@@ -176,12 +199,23 @@ bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mu
         }
         if (!ep->opened || frame->type != MUX_OPEN_OK || mux_stream_confirm(set, id, now) != MUX_STREAM_OK) goto error;
         buffer_t *in = &ep->local->tx_buf;
-        size_t early = buffer_avail_read(in);
-        if (early && mux_stream_append(set, id, MUX_TX, buffer_read_ptr(in), early, now) != MUX_STREAM_OK) goto error;
+        /* Pipelined bytes stay behind the SOCKS reply until both credit
+         * levels allow transmission. They never bypass scheduler admission. */
+        uint8_t reply[10];
+        size_t length = socks5_build_response(reply, 0, NULL, 0);
+        ep->early = buffer_avail_read(in);
+        if (ep->early > MAX_BUFFER_SIZE - length) goto error;
+        if (ep->early) memmove(in->data + length, buffer_read_ptr(in), ep->early);
+        memcpy(in->data, reply, length);
         in->read_pos = 0;
-        in->write_pos = socks5_build_response(in->data, 0, NULL, 0);
+        in->write_pos = length;
+        ep->request = length; /* Offset of the first unsent early byte. */
         ep->confirmed = true;
+        ep->credit = mux_credit_new(pool->stream_window);
         ctx->monitor.tcp_active++;
+    } else if (frame->type == MUX_WINDOW_UPDATE) {
+        if (!mux_credit_update(&ep->credit, delta)) goto error;
+        return true;
     } else if (frame->type == MUX_DATA) {
         if (mux_stream_append(set, id, MUX_RX, frame->payload, frame->length, now) != MUX_STREAM_OK) goto error;
     } else if (frame->type == MUX_FIN) {
@@ -202,8 +236,54 @@ static size_t encode(mux_endpoints_t *pool, const mux_frame_t *frame)
     return mux_frame_encode(pool->output, MUX_FRAME_MAX, frame);
 }
 
-/* Pull at most one chunk when TLS has a free output slot. The socket's
- * readable bit remains set until EAGAIN, including across an ET pause. */
+/* The transport serializes reads and writes, so while an encoded grant is
+ * pinned no more DATA can be decoded. A failed write retires the transport. */
+static size_t grant(mux_endpoints_t *pool, mux_credit_t *credit, uint32_t id)
+{
+    uint32_t delta = htonl((uint32_t)credit->returned);
+    mux_frame_t f = {MUX_WINDOW_UPDATE, id, (const uint8_t *)&delta, sizeof(delta)};
+    size_t size = encode(pool, &f);
+    if (size) {
+        credit->receive += credit->returned;
+        credit->returned = 0;
+    }
+    return size;
+}
+
+/* Read no more than the available credit. BUFFER_EOF is distinct from
+ * a credit pause and EAGAIN, which both return zero. */
+static int pull(server_context_t *ctx, endpoint_t *ep, uint8_t *buf, size_t room)
+{
+    if (ep->early) {
+        if (!room) return 0;
+        buffer_t *in = &ep->local->tx_buf;
+        size_t n = room < ep->early ? room : ep->early;
+        memcpy(buf, in->data + ep->request, n);
+        ep->request += n;
+        ep->early -= n;
+        if (!ep->early) buffer_recycle(ctx, in);
+        return (int)n;
+    }
+    /* FIN consumes no credit. Peek once at a closed window to distinguish
+     * EOF from payload without draining the socket. */
+    if (!room && ep->paused) return 0;
+    ep->paused = false;
+    ssize_t n;
+    do n = recv(ep->local->fd, buf, room ? room : 1, room ? 0 : MSG_PEEK); while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        ep->readable = false;
+        return 0;
+    }
+    if (!n) return BUFFER_EOF;
+    if (n > 0 && !room) {
+        ep->paused = true;
+        return 0;
+    }
+    return (int)n;
+}
+
+/* Pull at most one quantum when TLS has a free output slot. A paused
+ * endpoint keeps its ET readiness until the next usable credit grant. */
 static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
 {
     mux_endpoints_t *pool = ep->pool;
@@ -237,26 +317,30 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
         return size;
     }
     if (ep->local) {
-        if (!ep->confirmed || !ep->readable || ep->local->read_eof) return 0;
-        f.length = mux_stream_peek(set, ep->id, MUX_TX, &f.payload);
-        if (!f.length) {
-            uint8_t *buf = pool->output + MUX_HEADER_SIZE;
-            ssize_t n;
-            do n = recv(ep->local->fd, buf, ENDPOINT_CHUNK, 0); while (n < 0 && errno == EINTR);
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                ep->readable = false;
-                return 0;
-            }
-            if (n < 0) goto error;
-            if (!n) {
-                ep->local->read_eof = true;
-                if (mux_stream_fin(set, ep->id, MUX_TX, now) != MUX_STREAM_OK) goto error;
-            } else {
-                if (mux_stream_append(set, ep->id, MUX_TX, buf, (size_t)n, now) != MUX_STREAM_OK) goto error;
-                f.length = mux_stream_peek(set, ep->id, MUX_TX, &f.payload);
-            }
+        if (!ep->confirmed) return 0;
+        bool due = mux_credit_due(&ep->credit);
+        size_t room = ep->credit.send < pool->credit.send ? ep->credit.send : pool->credit.send;
+        if (room > ENDPOINT_CHUNK) room = ENDPOINT_CHUNK;
+        if (due && (!ep->prefer_data || !room || !ep->readable || ep->local->read_eof)) {
+            ep->prefer_data = true;
+            return grant(pool, &ep->credit, ep->id);
         }
-        f.type = f.length ? MUX_DATA : MUX_FIN;
+        if (!ep->readable || ep->local->read_eof) return 0;
+        ep->prefer_data = false;
+        uint8_t *buf = pool->output + MUX_HEADER_SIZE;
+        int n = pull(ctx, ep, buf, room);
+        if (!n) return due ? grant(pool, &ep->credit, ep->id) : 0;
+        if (n == BUFFER_EOF) {
+            ep->local->read_eof = true;
+            if (mux_stream_fin(set, ep->id, MUX_TX, now) != MUX_STREAM_OK) goto error;
+            f.type = MUX_FIN;
+        } else {
+            if (n < 0 || mux_stream_append(set, ep->id, MUX_TX, buf, (size_t)n, now) != MUX_STREAM_OK) goto error;
+            f.type = MUX_DATA;
+            f.length = mux_stream_peek(set, ep->id, MUX_TX, &f.payload);
+            ep->credit.send -= f.length;
+            pool->credit.send -= f.length;
+        }
         return encode(pool, &f);
     }
 error:
@@ -266,6 +350,9 @@ error:
 
 size_t mux_endpoint_output(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
 {
+    if (mux_credit_due(&pool->credit)) return grant(pool, &pool->credit, 0);
+    /* Rotate after every attempt, including blocked streams. A complete
+     * pass without a frame restores the cursor rather than favoring ID 1. */
     size_t count = pool->count;
     pool->wake_writer = false;
     while (count--) {
@@ -280,6 +367,7 @@ size_t mux_endpoint_output(server_context_t *ctx, mux_endpoints_t *pool, int64_t
 
 void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
 {
+    if (pool->writing_type == MUX_WINDOW_UPDATE) return;
     endpoint_t *ep = find(pool, pool->writing_id);
     if (!ep || !ep->local) return;
     if (pool->writing_type == MUX_OPEN) ep->opened = true;
@@ -289,6 +377,7 @@ void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, int64_t 
             return;
         }
         ep->confirmed = true;
+        ep->credit = mux_credit_new(pool->stream_window);
         ctx->monitor.tcp_active++;
     } else if (pool->writing_type == MUX_FIN) {
         committed(ctx, ep, MUX_TX, now);

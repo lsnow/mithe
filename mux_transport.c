@@ -12,6 +12,7 @@
 #define SETTINGS_SIZE 11
 #define AUTH_SIZE (SETTINGS_SIZE + HASH_HEX_LEN)
 #define CONTROL_BATCH 64
+#define MUX_BUDGET (512u * 1024 * 1024)
 
 typedef enum {
     DIALING, SEND_OFFER, WAIT_OFFER, SEND_AUTH, WAIT_AUTH, SEND_ACK, WAIT_ACK, READY, DRAINING
@@ -25,7 +26,7 @@ struct mux_transport {
     mux_streams_t *streams;
     mux_decoder_t *decoder;
     uint8_t record[AUTH_SIZE], nonce[8];
-    size_t offset, pending;
+    size_t offset, pending, reservation;
     int64_t auth_deadline, idle_since, probe_at, pong_deadline, write_deadline;
     bool resume, read_wants_write, stream_write;
     mux_endpoints_t pool;
@@ -34,7 +35,7 @@ struct mux_transport {
 typedef struct {
     transport_driver_t driver; /* First: ctx->driver points to this member. */
     LIST_HEAD(, mux_transport) list;
-    size_t count, targets;
+    size_t count, targets, reserved;
 } manager_t;
 
 static manager_t *manager(const server_context_t *ctx)
@@ -67,6 +68,7 @@ static void detach(server_context_t *ctx, connection_t *conn)
     conn->transport = NULL;
     LIST_REMOVE(t, link);
     manager(ctx)->count--;
+    manager(ctx)->reserved -= t->reservation;
     mux_streams_free(t->streams);
     free(t->decoder);
     OPENSSL_cleanse(t->record, sizeof(t->record));
@@ -114,14 +116,29 @@ static bool negotiate(mux_transport_t *t, bool server)
     return true;
 }
 
-static bool ready(server_context_t *ctx, mux_transport_t *t, int64_t now)
+/* A logical admission budget, not an RSS estimate. Charge a receive window,
+ * partial head/tail blocks per stream and fixed framing scratch space before
+ * acknowledging the settings. The queues themselves remain demand allocated. */
+static bool provision(server_context_t *ctx, mux_transport_t *t)
 {
     const config_t *cfg = t->conn->config;
+    size_t window = (size_t)t->limits.connection_window;
+    size_t charge = window + (size_t)t->limits.max_streams * 8192 + 65536;
+    manager_t *m = manager(ctx);
+    if (charge > MUX_BUDGET - m->reserved) return false;
+    m->reserved += charge;
+    t->reservation = charge;
+    t->pool.stream_window = (size_t)t->limits.stream_window;
+    t->pool.credit = mux_credit_new(window);
     t->streams = mux_streams_new(&t->limits, cfg->run_type == RUN_SERVER,
                                  (uint64_t)cfg->dial_timeout * 1000, (uint64_t)cfg->idle_timeout * 1000);
     t->decoder = calloc(1, sizeof(*t->decoder));
-    if (!t->streams || !t->decoder) return false;
-    if (cfg->run_type == RUN_CLIENT) dial_complete(ctx, t->conn);
+    return t->streams && t->decoder;
+}
+
+static bool ready(server_context_t *ctx, mux_transport_t *t, int64_t now)
+{
+    if (t->conn->type == CONN_TYPE_CLIENT) dial_complete(ctx, t->conn);
     t->phase = READY;
     t->idle_since = t->pool.count ? 0 : now;
     t->probe_at = now + t->limits.keepalive_interval * 1000;
@@ -155,14 +172,14 @@ static bool advance(server_context_t *ctx, mux_transport_t *t, int64_t now)
                 match |= CRYPTO_memcmp(t->record + SETTINGS_SIZE, cfg->password_hashes[i], HASH_HEX_LEN) == 0;
             }
             OPENSSL_cleanse(t->record + SETTINGS_SIZE, HASH_HEX_LEN);
-            if (!match || !negotiate(t, true)) return false;
+            if (!match || !negotiate(t, true) || !provision(ctx, t)) return false;
             t->phase = SEND_ACK;
             return true;
         }
         case WAIT_ACK: {
             uint8_t expected[SETTINGS_SIZE];
             settings(expected, &t->limits);
-            if (memcmp(t->record, expected, sizeof(expected))) return false;
+            if (memcmp(t->record, expected, sizeof(expected)) || !provision(ctx, t)) return false;
             return ready(ctx, t, now);
         }
         case SEND_ACK:
@@ -279,7 +296,8 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
             t->resume = true;
             return true;
         }
-        if (t->pool.count && (try_output || read_blocked) && !t->read_wants_write) {
+        if ((t->pool.count || mux_credit_due(&t->pool.credit)) &&
+            (try_output || read_blocked) && !t->read_wants_write) {
             if (!t->pool.output) t->pool.output = malloc(MUX_FRAME_MAX);
             if (!t->pool.output) return false;
             t->pending = mux_endpoint_output(ctx, &t->pool, now);
@@ -298,7 +316,7 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
             int n = transfer(t, false, in->data, MAX_BUFFER_SIZE);
             if (n <= 0) {
                 if (!t->read_wants_write) buffer_recycle(ctx, in);
-                if (n < 0 || t->read_wants_write || !t->pool.count) return n == 0;
+                if (n < 0 || t->read_wants_write || (!t->pool.count && !mux_credit_due(&t->pool.credit))) return n == 0;
                 read_blocked = true;
                 continue;
             }
@@ -495,5 +513,5 @@ void mux_client_enable(server_context_t *ctx)
 
 mux_streams_t *mux_transport_streams(mux_transport_t *t)
 {
-    return t ? t->streams : NULL;
+    return t && t->phase >= READY ? t->streams : NULL;
 }

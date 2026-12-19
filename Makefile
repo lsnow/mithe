@@ -87,6 +87,7 @@ test: all $(OBJDIR)/test-mux-frame $(OBJDIR)/test-mux-stream $(OBJDIR)/test-mux-
 	python3 -B tests/mux_transport.py $(OBJDIR)/test-mux-transport
 	python3 -B tests/mux_client.py $(OBJDIR)/test-mux-transport
 	python3 -B tests/mux_server.py $(OBJDIR)/test-mux-transport
+	python3 -B tests/mux_flow.py $(OBJDIR)/test-mux-transport
 	python3 -B tests/tls_policy.py ./$(TARGET)
 	python3 -B tests/chain.py ./$(TARGET)
 	python3 -B tests/reload.py ./$(TARGET)

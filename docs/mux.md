@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.6 connects the isolated mux server to real TCP targets.**
+**23.7 adds two-level flow control and rotating stream scheduling.**
 `mux.enabled: true` still fails validation, startup and reload. The standard
 executable installs no transport driver and does not link the mux codec,
 stream index or TLS transport. Only `test-mux-transport` installs the driver,
@@ -82,7 +82,7 @@ Unknown versions/types, bad scopes, impossible lengths and invalid bodies are
 terminal errors. Do not scan for a new header or reinterpret bytes as standard
 traffic. Call `mux_decoder_finish` once at EOF: it succeeds only at a frame
 boundary on a healthy decoder. Stream existence, ordering, outstanding PINGs,
-negotiated window limits and credit arithmetic belong to the later state
+negotiated window limits and credit arithmetic belong to the endpoint and transport state
 machines; a syntactically valid frame does not authorize a state transition.
 
 ## Logical stream index (23.3)
@@ -202,8 +202,7 @@ and includes waiting for TLS. Timeout returns code 6 if still opening.
 One physical writer alternates frame input and output. It rotates through
 endpoints and pulls at most 4096 bytes per turn, retaining the encoded frame
 across TLS retries. Local EPOLLET reads resume until EAGAIN. The receive queue
-is bounded; until remote credit is implemented, overflow resets the affected
-stream instead of blocking or silently dropping bytes. FIN follows queued
+is bounded by the two negotiated windows described below. FIN follows queued
 data, and the reverse direction remains usable. RESET releases only its own
 endpoint. A physical failure closes all attached sockets without replay.
 
@@ -239,8 +238,44 @@ its endpoints and cancels their pending work before releasing the stream index.
 `mux_endpoint.c` shares the bounded forwarding queues, event dispatch and
 half-close handling between both roles. `tests/mux_server.py` checks the
 server wire contract and runs a real SOCKS client → C mux client → C mux
-server → TCP target path. Remote credit updates and slow-consumer scheduling
-remain for 23.7; these tests do not make the extension production-ready.
+server → TCP target path.
+
+## Flow control and scheduling (23.7)
+
+Each direction starts with `stream_window` per confirmed stream and
+`connection_window` shared across the transport. Only DATA payload consumes
+credit. The writer reserves both balances once when encoding a pinned frame,
+not again on partial TLS writes. It never consumes more socket data than the
+smaller available balance. Pipelined SOCKS bytes use the same accounting.
+At zero credit the writer can still detect EOF with a non-consuming peek,
+process FIN, RESET and other control frames, and serve other eligible streams.
+A grant resumes a paused socket without needing another readable edge.
+
+WINDOW_UPDATE carries a nonzero network-order increment. ID zero replenishes
+the aggregate; a stream ID replenishes only that stream. A grant cannot lift
+the sender above the negotiated limit. A stream violation resets its stream,
+while aggregate overrun terminates the transport. Receiving DATA consumes
+both windows before buffering. Only bytes accepted by the local socket count
+as delivered. Updates are batched at half a window or 32 KiB, whichever is
+smaller. When the window is exhausted, any progress triggers an update.
+Discarding unread bytes on reset restores aggregate capacity, not stream
+capacity. Late DATA crossing RESET is charged and discarded the same way.
+The sender never refunds in-flight DATA itself.
+
+The writer rotates through endpoint IDs with a maximum 4096-byte DATA quantum.
+It skips blocked streams and alternates pending per-stream grants with data.
+This is round-robin service, not a bandwidth guarantee. Leave aggregate headroom
+above one stream window for isolation: an exhausted aggregate pauses **all**
+DATA in that direction. This cannot eliminate TCP head-of-line blocking.
+
+Before acknowledging settings the isolated event loop charges a shared
+512 MiB admission budget: `connection_window + 8192 * max_streams + 65536`
+bytes per transport for receive credit, partial blocks and framing. Admission
+is refused if it would exceed the budget; teardown releases the charge. This
+is a logical bound, not an allocation or an RSS limit. Socket buffers, OpenSSL
+and endpoint metadata have additional costs. `tests/mux_flow.py` covers exact
+credit boundaries, rotation, stalled readers in both directions, reset
+accounting and budget reuse.
 
 ## Transport ownership and remaining integration contracts
 

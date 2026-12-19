@@ -14,7 +14,7 @@ from unittest.mock import patch
 from loopback import HOST, certificate, endpoint, fd_count, proxy, receive, wait_stats, udp_roundtrip
 from mux_transport import ALPN, DIGEST, listener, settings, eof
 
-OPEN, OK, ERROR, DATA, FIN, RESET = range(1, 7)
+OPEN, OK, ERROR, DATA, FIN, RESET, UPDATE = range(1, 8)
 TARGET = endpoint('localhost', 8080)
 
 
@@ -22,9 +22,13 @@ def frame(kind, sid, data=b''):
     return struct.pack('!BBHI', 1, kind, len(data), sid) + data
 
 
+def update(sid, delta):
+    return frame(UPDATE, sid, struct.pack('!I', delta))
+
+
 def read(peer):
     version, kind, length, sid = struct.unpack('!BBHI', receive(peer, 8))
-    assert version == 1 and 0 < sid and length <= 16376
+    assert version == 1 and (sid or kind == UPDATE) and length <= 16376
     return kind, sid, bytes(receive(peer, length))
 
 
@@ -60,12 +64,12 @@ def client(connections=1, limit=4, **options):
 
 
 @contextmanager
-def accept(srv, limit=4):
+def accept(srv, limit=4, **limits):
     with srv.accept()[0] as raw:
         raw.settimeout(5)
         with server.wrap_socket(raw, server_side=True) as peer:
             assert peer.selected_alpn_protocol() == ALPN
-            offer = settings(streams=limit)
+            offer = settings(streams=limit, **limits)
             peer.sendall(offer)
             assert receive(peer, 67) == offer + DIGEST
             peer.sendall(offer)
@@ -117,17 +121,23 @@ def check_bulk():
         assert read(peer) == (OPEN, 1, TARGET)
         peer.sendall(frame(OK, 1))
         reply(a)
-        a.sendall(data[900:])
-        a.shutdown(socket.SHUT_WR)
         got = bytearray()
-        while len(got) < len(data):
-            kind, sid, part = read(peer)
-            assert (kind, sid) == (DATA, 1) and part
-            got.extend(part)
+        with ThreadPoolExecutor(1) as pool:
+            writer = pool.submit(a.sendall, data[900:])
+            while len(got) < len(data):
+                kind, sid, part = read(peer)
+                assert (kind, sid) == (DATA, 1) and part
+                got.extend(part)
+                peer.sendall(update(1, len(part)) + update(0, len(part)))
+            writer.result()
+        a.shutdown(socket.SHUT_WR)
         assert got == data and read(peer) == (FIN, 1, b'')
         for i in range(0, len(data), 8192):
             peer.sendall(frame(DATA, 1, data[i:i + 8192]))
             assert receive(a, len(data[i:i + 8192])) == data[i:i + 8192]
+            if (i + 8192) % 32768 == 0:
+                grants = {read(peer), read(peer)}
+                assert grants == {(UPDATE, sid, struct.pack('!I', 32768)) for sid in (0, 1)}
         peer.sendall(frame(FIN, 1))
         eof(a)
 
@@ -143,6 +153,10 @@ def check_duplex():
         sent = 0
         while sent < len(data):
             kind, sid, chunk = read(peer)
+            if kind == UPDATE:
+                # Echo consumed bytes and grants symmetrically, not on receipt.
+                peer.sendall(frame(kind, sid, chunk))
+                continue
             assert (kind, sid) == (DATA, 1) and chunk == data[sent:sent + len(chunk)]
             peer.sendall(frame(DATA, 1, chunk))
             sent += len(chunk)
@@ -225,7 +239,7 @@ def check_many():
             eof(local)
 
 
-def main(tmp):
+def setup(tmp):
     global work, tls, server
     work = Path(tmp)
     cert, key = certificate(work)
@@ -233,6 +247,11 @@ def main(tmp):
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(cert, key)
     server.set_alpn_protocols([ALPN])
+    return cert, key
+
+
+def main(tmp):
+    cert, key = setup(tmp)
     check_pair()
     check_bulk()
     check_duplex()
