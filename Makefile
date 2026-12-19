@@ -24,7 +24,7 @@ SRCS := $(file <sources.txt)
 OBJS := $(addprefix $(OBJDIR)/,$(SRCS:.c=.o))
 TARGET = trojan
 
-WITH_WEB ?= 0
+WITH_WEB ?= 1
 PROGRAMS = $(TARGET) trojan-ctl $(if $(filter 1,$(WITH_WEB)),trojan-web)
 .PHONY: all clean test test-web install uninstall FORCE
 all: $(PROGRAMS)
@@ -87,7 +87,7 @@ EXAMPLESDIR = $(PREFIX)/share/trojan/examples
 LICENSEDIR = $(PREFIX)/share/licenses/trojan-c
 UNITDIR = $(PREFIX)/lib/systemd/system
 SYSUSERSDIR = $(PREFIX)/lib/sysusers.d
-WITH_SYSTEMD ?= 0
+WITH_SYSTEMD ?= 1
 
 install: all
 	install -Dm755 $(PROGRAMS) -t "$(DESTDIR)$(BINDIR)"
@@ -109,4 +109,4 @@ endif
 
 .PHONY: test-install
 test-install:
-	python3 tests/install.py
+	WITH_WEB=$(WITH_WEB) python3 tests/install.py
