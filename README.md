@@ -42,7 +42,21 @@ Set `remote_addr` to your server's hostname. Point applications at the SOCKS5 pr
 }
 ```
 
-Set `ssl.cert` to the PEM certificate chain and `ssl.key` to the matching private key. Restrict key permissions to `0600` or `0640`.
+Set `ssl.cert` to the PEM certificate chain and `ssl.key` to the matching private key. You can share Nginx's certificate and key paths, including Let's Encrypt symlinks. Prefer `0600` or `0640` with a trusted group. A `0644` key triggers a warning but loads; group- or world-writable keys are rejected.
+
+If `ssl.pem` contains both the leaf certificate and its private key, and `ca.cer` contains the intermediate certificates, replace the server's `ssl` section with:
+
+```json
+{
+    "ssl": {
+        "cert": "/etc/httpd/ssl/test.com/ssl.pem",
+        "key": "/etc/httpd/ssl/test.com/ssl.pem",
+        "chain": "/etc/httpd/ssl/test.com/ca.cer"
+    }
+}
+```
+
+Use PEM CA certificates for this chain only (up to 16 certificates, 1 MiB), not a system trust bundle. Omit `ssl.chain` or leave it empty when using `fullchain.pem`. Reload after renewing the files.
 
 In server mode, `remote_addr` and `remote_port` specify the fallback service, not the Trojan listener. This example expects a plain HTTP server on `127.0.0.1:80`.
 

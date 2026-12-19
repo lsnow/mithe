@@ -1,11 +1,14 @@
 #include "trojan.h"
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/x509v3.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #define EXPIRY_WARNING_S (14 * 86400)
+#define MAX_CHAIN_CERTS 16
 
 static uint64_t cert_remaining(const X509 *cert)
 {
@@ -43,11 +46,18 @@ static int server_credentials(SSL_CTX *ctx, const config_t *cfg)
         return 0;
     }
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
-        (st.st_mode & (S_IWGRP | S_IROTH | S_IWOTH))) {
-        fprintf(stderr, "ssl.key must be a protected regular file (use 0600 or 0640)\n");
+    if (fstat(fd, &st) < 0) {
+        perror("Cannot stat ssl.key");
         close(fd);
         return 0;
+    }
+    if (!S_ISREG(st.st_mode) || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+        fprintf(stderr, "ssl.key must be a regular file without group or other write access\n");
+        close(fd);
+        return 0;
+    }
+    if (st.st_mode & S_IROTH) {
+        LOG_WARN("ssl.key allows read access to others; prefer 0600 or 0640 with a trusted group");
     }
     /* Read the checked descriptor, including when a certificate symlink rotates. */
     BIO *input = BIO_new_fd(fd, BIO_CLOSE);
@@ -79,6 +89,102 @@ static int server_credentials(SSL_CTX *ctx, const config_t *cfg)
         if (left <= EXPIRY_WARNING_S) {
             LOG_WARN("Server leaf certificate expires within 14 days");
         }
+    }
+    return ok;
+}
+
+/* An extra chain is sent to peers, never added to the local trust store.
+ * Follow issuer links rather than assuming a CA bundle is in wire order. */
+static bool append_issuers(SSL_CTX *ctx, X509 **certs, size_t count)
+{
+    STACK_OF(X509) *existing = NULL;
+    if (!SSL_CTX_get0_chain_certs(ctx, &existing)) {
+        return false;
+    }
+    X509 *child = SSL_CTX_get0_certificate(ctx);
+    bool used[MAX_CHAIN_CERTS] = {false};
+    for (int i = 0; i < sk_X509_num(existing); i++) {
+        child = sk_X509_value(existing, i);
+        for (size_t j = 0; j < count; j++) {
+            if (X509_cmp(child, certs[j]) == 0) used[j] = true;
+        }
+    }
+    bool root = false;
+    while (!root) {
+        size_t i = 0;
+        while (i < count && (used[i] || X509_check_issued(certs[i], child) != X509_V_OK)) {
+            i++;
+        }
+        if (i == count) {
+            break;
+        }
+        X509 *issuer = certs[i];
+        EVP_PKEY *pub = X509_get0_pubkey(issuer);
+        if (!pub || X509_verify(child, pub) != 1) {
+            return false;
+        }
+        /* Do not send a self-signed root from the extra file. */
+        root = X509_check_issued(issuer, issuer) == X509_V_OK && X509_verify(issuer, pub) == 1;
+        if (!root && !SSL_CTX_add1_chain_cert(ctx, issuer)) {
+            return false;
+        }
+        for (size_t j = 0; j < count; j++) {
+            if (X509_cmp(issuer, certs[j]) == 0) used[j] = true;
+        }
+        child = issuer;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!used[i]) {
+            fprintf(stderr, "ssl.chain: missing or unrelated issuer certificate\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool server_chain(SSL_CTX *ctx, const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) {
+        perror("Cannot open ssl.chain");
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 1024 * 1024) {
+        fprintf(stderr, "ssl.chain must be a nonempty regular PEM file (max 1 MiB)\n");
+        close(fd);
+        return false;
+    }
+    FILE *file = fdopen(fd, "rb");
+    if (!file) {
+        close(fd);
+        return false;
+    }
+    X509 *certs[MAX_CHAIN_CERTS];
+    size_t count = 0;
+    bool ok = false;
+    for (;;) {
+        int c;
+        do {
+            c = fgetc(file);
+        } while (isspace(c));
+        if (c == EOF) {
+            ok = !ferror(file) && count && append_issuers(ctx, certs, count);
+            break;
+        }
+        if (c != '-' || ungetc(c, file) == EOF || count == MAX_CHAIN_CERTS) {
+            break;
+        }
+        X509 *cert = PEM_read_X509(file, NULL, pem_password, "");
+        if (!cert || X509_check_ca(cert) <= 0) {
+            X509_free(cert);
+            break;
+        }
+        certs[count++] = cert;
+    }
+    fclose(file);
+    for (size_t i = 0; i < count; i++) {
+        X509_free(certs[i]);
     }
     return ok;
 }
@@ -394,6 +500,10 @@ SSL_CTX *tls_context_new(config_t *cfg)
         }
         field = "ssl.cert / ssl.key";
         if (!server_credentials(ctx, cfg)) {
+            goto fail;
+        }
+        field = "ssl.chain";
+        if (cfg->ssl.chain[0] && !server_chain(ctx, cfg->ssl.chain)) {
             goto fail;
         }
         if (cfg->ssl.prefer_server_cipher) {

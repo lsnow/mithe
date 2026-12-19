@@ -71,6 +71,8 @@ if python.found() and find_program('openssl', required : false).found()
     test('TLS policy, certificate dates and negotiation', python,
         args : ['-B', files('tests/tls_policy.py')[0], trojan_exe] +
             (openssl_dep.version().version_compare('>=3.0') ? ['--require-groups'] : []))
+    test('Separate server certificate chain', python,
+        args : ['-B', files('tests/chain.py')[0], trojan_exe])
     test('Live reload and runtime stats', python,
         args : ['-B', files('tests/reload.py')[0], trojan_exe])
     test('Local management socket', python,

@@ -99,6 +99,7 @@ typedef struct {
         bool prefer_server_cipher;
         int min_version;
         char cert[512];
+        char chain[512];
         char key[512];
         char key_password[256];
         char cipher[512];

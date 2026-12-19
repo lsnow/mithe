@@ -108,6 +108,12 @@ static int read_ssl(sjson_node *obj, config_t *cfg)
             continue;
         }
         STRING(cfg->ssl, cert)
+        if (!strcmp(node->key, "chain")) {
+            if (cfg->run_type != RUN_SERVER || !text(node, cfg->ssl.chain, sizeof(cfg->ssl.chain))) {
+                return invalid("ssl.chain");
+            }
+            continue;
+        }
         STRING(cfg->ssl, key)
         STRING(cfg->ssl, key_password)
         STRING(cfg->ssl, cipher)

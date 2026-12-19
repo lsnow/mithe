@@ -39,6 +39,7 @@ def config_checks(directory, cert, key):
         assert result.returncode == (0 if valid else 1), result.stderr
         assert b'not-for-logs' not in result.stderr
         assert b'\x1b[' not in result.stderr, 'ANSI colors in redirected log'
+        return result.stderr
 
     base = dict(run_type='client', remote_addr=HOST, password=['not-for-logs'])
     validate(base, True)
@@ -73,12 +74,17 @@ def config_checks(directory, cert, key):
     example['ssl'].update(cert=cert, key=key, alpn_port_override={'h2': 81})
     example['mysql'] = dict(enabled=False, server_addr=HOST, database='trojan')
     validate(example, True)
-    for mode in (0o644, 0o660):
+    shared = directory / 'privkey.pem'
+    shared.symlink_to(key)
+    linked = {**example, 'ssl': {**example['ssl'], 'key': str(shared)}}
+    for mode in (0o660, 0o602, 0o666):
         Path(key).chmod(mode)
-        validate(example)
-    Path(key).chmod(0o640)
-    validate(example, True)
-    Path(key).chmod(0o600)
+        validate(linked)
+    for mode in (0o644, 0o444, 0o640, 0o600):
+        Path(key).chmod(mode)
+        warnings = validate(linked, True)
+        assert (b'ssl.key allows read access to others' in warnings) == bool(mode & 0o004)
+    validate({**example, 'ssl': {**example['ssl'], 'key': str(fifo)}})
     validate({**example, 'preconnect_size': 1})
     for profile in ['firefox120', 'chrome120', 'ios14', 'firefox', 'chrome', 'ios']:
         validate({**base, 'ssl': dict(profile=profile, verify=False)})
