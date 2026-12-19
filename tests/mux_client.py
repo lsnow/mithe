@@ -205,12 +205,18 @@ def check_disconnect():
 def check_expiry():
     with client(dial_timeout=1) as (port, srv), request(port) as a, accept(srv) as peer:
         assert read(peer) == (OPEN, 1, TARGET)
-        reply(a, 6)
-        assert read(peer) == (RESET, 1, b'')
-        with request(port) as b:
+        with request(port) as b, request(port) as c:
             assert read(peer) == (OPEN, 2, TARGET)
+            assert read(peer) == (OPEN, 3, TARGET)
+            # Remove the middle deadline out of order. The confirmed stream
+            # must remain usable after both neighbors expire.
             peer.sendall(frame(OK, 2))
             reply(b)
+            for sid, local in ((1, a), (3, c)):
+                reply(local, 6)
+                assert read(peer) == (RESET, sid, b'')
+            b.sendall(b'live')
+            assert read(peer) == (DATA, 2, b'live')
             peer.sendall(frame(RESET, 2))
             eof(b)
     with client(dial_timeout=1) as (port, srv), request(port) as a, srv.accept()[0], request(port) as b:

@@ -67,6 +67,9 @@ static mux_transport_t *attach(server_context_t *ctx, connection_t *conn)
     t->pool.owner = conn;
     if (conn->type == CONN_TYPE_SERVER) t->pool.targets = &m->targets;
     TAILQ_INIT(&t->pool.endpoints);
+    TAILQ_INIT(&t->pool.ready);
+    TAILQ_INIT(&t->pool.blocked);
+    TAILQ_INIT(&t->pool.opening);
     t->phase = DIALING;
     conn->transport = t;
     LIST_INSERT_HEAD(&m->list, t, link);
@@ -167,6 +170,9 @@ static bool provision(server_context_t *ctx, mux_transport_t *t)
     if (charge > MUX_BUDGET - m->reserved) return false;
     m->reserved += charge;
     t->reservation = charge;
+    t->pool.bucket_count = (size_t)t->limits.max_streams;
+    t->pool.buckets = calloc(t->pool.bucket_count, sizeof(*t->pool.buckets));
+    if (!t->pool.buckets) return false;
     t->pool.stream_window = (size_t)t->limits.stream_window;
     t->pool.credit = mux_credit_new(t->pool.stream_window, window);
     t->streams = mux_streams_new(&t->limits, cfg->run_type == RUN_SERVER,
@@ -394,7 +400,7 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
             t->resume = true;
             return true;
         }
-        if ((t->pool.count || mux_credit_due(&t->pool.credit)) &&
+        if ((!TAILQ_EMPTY(&t->pool.ready) || mux_credit_due(&t->pool.credit)) &&
             (try_output || read_blocked) && !t->read_wants_write) {
             if (!t->pool.output) t->pool.output = malloc(MUX_FRAME_MAX);
             if (!t->pool.output) return false;

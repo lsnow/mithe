@@ -6,9 +6,14 @@
 #include "mux_flow.h"
 #include <sys/queue.h>
 
+TAILQ_HEAD(endpoint_queue, mux_endpoint);
+LIST_HEAD(endpoint_bucket, mux_endpoint);
+
 /* Per-transport endpoints share one pinned output slot and one TLS writer. */
 typedef struct {
-    TAILQ_HEAD(, mux_endpoint) endpoints;
+    struct endpoint_queue endpoints, ready, blocked, opening;
+    struct endpoint_bucket *buckets;
+    size_t bucket_count;
     connection_t *owner;
     size_t count, remote_fins, stream_window;
     mux_credit_t credit;
@@ -21,7 +26,9 @@ typedef struct {
 } mux_endpoints_t;
 
 typedef struct mux_endpoint {
-    TAILQ_ENTRY(mux_endpoint) link;
+    TAILQ_ENTRY(mux_endpoint) link, work, timer;
+    LIST_ENTRY(mux_endpoint) bucket;
+    struct endpoint_queue *queued;
     mux_endpoints_t *pool;
     connection_t *local;
     uint32_t id;
@@ -32,6 +39,8 @@ typedef struct mux_endpoint {
     bool opened, confirmed, readable, paused, prefer_data, remote_fin;
 } endpoint_t;
 
+void mux_endpoint_index(endpoint_t *ep);
+void mux_endpoint_schedule(endpoint_t *ep);
 void mux_client_bind(server_context_t *ctx, mux_endpoints_t *pool, connection_t *local, size_t request);
 /* OPEN has already passed frame validation and ID admission. Zero means the
  * endpoint owns the response, including synchronous dial failure. */

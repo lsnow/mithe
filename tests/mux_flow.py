@@ -142,6 +142,32 @@ def check_rotation():
         assert {read(peer) for _ in sockets} == {(FIN, i, b'') for i in range(1, 5)}
 
 
+def check_parked():
+    with session() as (port, first, peer), request(port) as second, request(port) as third:
+        open_stream(peer, 2, second)
+        open_stream(peer, 3, third)
+        first.sendall(b'x' * WINDOW)
+        payload(peer, 1, b'x' * WINDOW)
+        second.sendall(b'discard')
+        third.sendall(b'pending')
+        quiet(peer)
+        # RX progress must wake a credit-only turn even while TX is parked.
+        peer.sendall(frame(DATA, 3, b'r' * 8192))
+        assert receive(third, 8192) == b'r' * 8192
+        assert {read(peer), read(peer)} == {(UPDATE, sid, struct.pack('!I', 8192)) for sid in (0, 3)}
+        peer.sendall(frame(RESET, 2))
+        eof(second)
+        # No further EPOLLIN is needed, even after repeated one-byte grants.
+        for byte in b'pending':
+            peer.sendall(update(0, 1))
+            assert read(peer) == (DATA, 3, bytes([byte]))
+        third.shutdown(socket.SHUT_WR)
+        assert read(peer) == (FIN, 3, b'')
+        peer.sendall(frame(FIN, 3) + frame(RESET, 1))
+        eof(third)
+        eof(first)
+
+
 def check_updates():
     with session(2 * WINDOW) as (port, local, peer):
         local.sendall(b'a' * WINDOW + b'b')
@@ -341,6 +367,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     check_gates()
     check_quantum()
     check_rotation()
+    check_parked()
     check_updates()
     check_consumption()
     check_saturated()

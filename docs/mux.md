@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.8.4 adapts the DATA quantum in the isolated build.**
+**23.8.5 schedules ready endpoints and indexes stream IDs in the isolated build.**
 See [23.8.1 profiling](mux-profile.md) for the local benchmark and hotspot measurements.
 
 `mux.enabled: true` still fails validation, startup and reload. The standard
@@ -279,6 +279,33 @@ is a logical bound, not an allocation or an RSS limit. Socket buffers, OpenSSL
 and endpoint metadata have additional costs. `tests/mux_flow.py` covers exact
 credit boundaries, rotation, stalled readers in both directions, reset
 accounting and budget reuse.
+
+## Ready endpoints and ID lookup (23.8.5)
+
+Each transport keeps its own endpoint index, separate from the stream state
+index. Allocate one bucket per negotiated stream slot during provisioning.
+Use the full nonzero ID for comparisons in each collision chain. Index server
+endpoints before dialing (failure may be synchronous), and client endpoints
+only when assigned an ID. Keep terminal replies indexed until encoded. Lookup
+is expected constant time for well-distributed IDs, not worst-case constant
+time. The ownership list still serves GOAWAY cutoff, final EOF and teardown.
+
+The writer pops a ready FIFO rather than rotating through every endpoint.
+An endpoint has one work link, either ready, waiting for aggregate credit,
+or detached. Repeated epoll edges cannot create duplicate entries. A DATA
+sender rejoins at the tail after the pinned frame completes. EAGAIN on read
+clears readiness. A positive zero-credit peek preserves it: wait for a stream
+grant by ID, or park in the aggregate FIFO if stream credit is available.
+An aggregate grant moves only that FIFO back to ready, in order. This work
+is proportional to the number parked, not to the number of idle sockets.
+Credit returns and terminal replies can bypass a pause. In particular, a
+partial RX drain followed by EAGAIN must still schedule any grant now due.
+
+Client admission deadlines use a separate FIFO including reservations made
+before TLS is ready. A transport has one configuration generation and one
+fixed dial timeout, so expiry stops at the first future deadline. Confirmation
+and cancellation unlink arbitrary entries. Stream-level idle expiry continues
+to use the existing stream timer queues. No new wire fields or settings.
 
 ## Adaptive DATA scheduling (23.8.4)
 

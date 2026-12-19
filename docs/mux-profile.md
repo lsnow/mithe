@@ -243,3 +243,31 @@ With the delayed-loopback settings above (8 MiB stream, 16 MiB aggregate,
 15 ms each way, 32 MiB, three alternating rounds), medians changed from
 135.58 to 136.89 MiB/s upload and 136.52 to 140.22 MiB/s download. The large
 local gains did not carry over to this delayed workload.
+
+## Ready queue and endpoint index (23.8.5)
+
+Fresh Make Release comparison against `770e88a`, using the same default mux
+windows and two physical transports. Four rounds per build (AB, BA, BA, AB).
+Use `--streams 1000 --amount 128` for bulk, selecting `upload` or `download`
+with `--workload`. Only the first pair transfers bulk data. For rotating
+64-byte echoes use `--workload echo --amount 5000`. CPU columns are medians
+of the two event loops' combined CPU time per MiB or per complete echo.
+
+| 1000 streams | Before | Ready queue | CPU µs/unit before → after |
+| --- | ---: | ---: | ---: |
+| One uploading | 307.09 MiB/s | 367.96 MiB/s | 4900 → 3599 |
+| One downloading | 309.97 MiB/s | 345.87 MiB/s | 4863 → 3823 |
+| Rotating echoes | 9092/s | 9841/s | 99.43 → 66.37 |
+
+Single-stream controls (512 MiB or 5000 echoes) showed no corresponding
+improvement: upload 367.87 → 360.89 MiB/s, download 386.09 → 382.06 MiB/s,
+echo 13304 → 13157/s. The extra links and bucket heads have a memory cost.
+Median combined pre-transfer RSS for 1000-stream upload was 21858 → 21988 KiB;
+this includes allocator variation, not just endpoint metadata.
+
+Separate `--tool perf --streams 1000 --amount 1024` upload samples placed
+33.59% → 0.40% of client cycles and 24.55% → below 0.05% of server cycles
+in `mux_endpoint_output`. Server `mux_endpoint_receive` fell from 11.47%
+to 0.64%. These are symbol self shares, not elapsed time: inlining and the
+unattributed share (16–32%) vary. This workload does not measure fairness
+among 1000 simultaneous bulk senders or worst-case hash collisions.

@@ -38,6 +38,7 @@ uint8_t mux_server_open(server_context_t *ctx, mux_endpoints_t *pool, const mux_
     ep->id = frame->stream_id;
     ep->local = target;
     target->endpoint = ep;
+    mux_endpoint_index(ep);
     TAILQ_INSERT_TAIL(&pool->endpoints, ep, link);
     pool->count++;
     (*pool->targets)++;
@@ -60,6 +61,7 @@ void mux_server_failed(server_context_t *ctx, connection_t *target)
     if (target->dial_deadline_ms && monotonic_ms() >= target->dial_deadline_ms) ep->error = 6;
     else ep->error = target->state == CONN_STATE_RESOLVING ? 4 : 1;
     mux_stream_reject(mux_transport_streams(pool->owner->transport), ep->id);
+    mux_endpoint_schedule(ep);
     pool->wake_writer = true;
     /* Wake an ET writer even if no more peer input follows this failure.
      * The maintenance sweep also checks wake_writer. */

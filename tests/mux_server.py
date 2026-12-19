@@ -108,6 +108,27 @@ def check_targets():
         wait_stats(proc, log, connect_retries=1, connect_ipv6=1, dial_active=0)
 
 
+def check_collisions():
+    # All four IDs occupy one bucket. Remove middle, head and tail entries
+    # and interleave late frames with live traffic on the same transport.
+    with server() as (port, _, _), listener() as target, transport(port, 4) as peer, ExitStack() as stack:
+        sockets = {}
+        for sid in (1, 5, 9, 13):
+            peer.sendall(opening(sid, target))
+            sockets[sid] = stack.enter_context(accept(target, peer, sid))
+        for retired in (5, 13, 1):
+            peer.sendall(frame(RESET, retired) + frame(DATA, retired, b'late'))
+            eof(sockets.pop(retired))
+            for sid, sock in sockets.items():
+                token = bytes([retired, sid])
+                peer.sendall(frame(DATA, sid, token))
+                assert receive(sock, len(token)) == token
+                sock.sendall(token)
+                assert read(peer) == (DATA, sid, token)
+        peer.sendall(frame(RESET, 9))
+        eof(sockets[9])
+
+
 def check_dns_cancel():
     gate = work / 'gate'
     with patch.dict(os.environ, TEST_DNS_GATE=str(gate)), server() as (port, proc, log), \
@@ -236,6 +257,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
     check_authentication()
     check_targets()
+    check_collisions()
     check_dns_cancel()
     check_limits()
     check_deadlines()
