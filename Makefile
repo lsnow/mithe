@@ -58,7 +58,7 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 -include $(OBJS:.o=.d) $(OBJDIR)/ctl.d $(OBJDIR)/control_client.d $(OBJDIR)/web.d $(OBJDIR)/web_auth.d
 
 $(OBJDIR)/test-dns: $(OBJS) $(OBJDIR)/tests/mock_dns.o sources.txt
-	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=getaddrinfo $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join $(OBJS) $(OBJDIR)/tests/mock_dns.o -o $@ $(LDLIBS)
 
 $(OBJDIR)/test-tfo: $(OBJS) $(OBJDIR)/tests/mock_tfo.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=setsockopt,--wrap=connect $(OBJS) $(OBJDIR)/tests/mock_tfo.o -o $@ $(LDLIBS)
@@ -77,6 +77,12 @@ test: all $(OBJDIR)/test-dns $(OBJDIR)/test-tfo $(if $(filter 1,$(WITH_WEB)),tes
 	python3 tests/loopback.py ./$(TARGET)
 	python3 tests/loopback.py ./$(TARGET) --udp
 	python3 tests/loopback.py $(OBJDIR)/test-dns --dns
+	python3 -B tests/dns_merge.py $(OBJDIR)/test-dns
+	python3 -B tests/dns_cache.py $(OBJDIR)/test-dns
+	python3 -B tests/dns_workers.py $(OBJDIR)/test-dns
+	python3 -B tests/dial_timeout.py $(OBJDIR)/test-dns
+	python3 -B tests/happy_eyeballs.py $(OBJDIR)/test-dns
+	python3 -B tests/dial_metrics.py $(OBJDIR)/test-dns ./trojan-ctl
 
 clean:
 	rm -rf build/make-release build/make-debug build/make-release-* build/make-debug-*

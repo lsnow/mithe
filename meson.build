@@ -99,10 +99,22 @@ if python.found() and find_program('openssl', required : false).found()
         objects : trojan_exe.extract_all_objects(recursive : true),
         pie : true,
         c_args : c_args,
-        link_args : link_args + ['-Wl,--wrap=getaddrinfo'],
+        link_args : link_args + ['-Wl,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join'],
         dependencies : [openssl_dep, threads_dep],
         build_by_default : false)
     test('DNS retry, cache and timeout', python, args : [loopback, dns_test, '--dns'])
+    test('Shared DNS queries and independent waiters', python,
+        args : ['-B', files('tests/dns_merge.py')[0], dns_test])
+    test('DNS LRU and negative caching', python,
+        args : ['-B', files('tests/dns_cache.py')[0], dns_test])
+    test('DNS worker count, startup rollback and queue limits', python,
+        args : ['-B', files('tests/dns_workers.py')[0], dns_test])
+    test('Outbound dial deadline across DNS, TCP retries and TLS', python,
+        args : ['-B', files('tests/dial_timeout.py')[0], dns_test])
+    test('Happy Eyeballs dual-stack TCP scheduling', python,
+        args : ['-B', files('tests/happy_eyeballs.py')[0], dns_test])
+    test('DNS and outbound dial metrics via CLI', python,
+        args : ['-B', files('tests/dial_metrics.py')[0], dns_test, ctl_exe])
 endif
 
 install_data('LICENSE', 'THIRD_PARTY_NOTICES',

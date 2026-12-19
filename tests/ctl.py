@@ -32,7 +32,10 @@ def check_instance(work, mode, tls):
         assert mode in run('-s', path, 'status').stdout
         assert 'preconnect_ready' in run('stats', '-s', path).stdout
         assert '%' in run('resources', '-s', path).stdout
-        assert 'accepts_per_s' in run('performance', '-s', path).stdout
+        perf = run('performance', '-s', path).stdout
+        assert all(key in perf for key in ('accepts_per_s', 'dns_cache_checks', 'dns_queue_samples',
+                                          'dial_active', 'connect_ipv4', 'connect_parallel'))
+        assert 'dial_timeout_bp' not in perf and 'dns_cache_hit' not in perf
         for cmd in ('resources', 'performance'):
             assert json.loads(run(cmd, '-j', '-s', path).stdout)['data']['pid'] == proc.pid
         config = json.loads(cfg.read_text())

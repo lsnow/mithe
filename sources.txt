@@ -10,6 +10,8 @@ monitor.c
 log.c
 preconnect.c
 resolver.c
+dial.c
+race.c
 server.c
 socks5.c
 tls.c

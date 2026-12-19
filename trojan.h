@@ -17,6 +17,8 @@
 #define UDP_TIMEOUT 60
 #define MAX_PASSWORDS 64
 #define MAX_PRECONNECT 16
+#define MAX_DNS_WORKERS 16
+#define DNS_PENDING 128
 #define HASH_HEX_LEN 56
 #define MAX_ALPN_OVERRIDES 16
 #define TLS_CACHE_SIZE 8
@@ -66,9 +68,9 @@ typedef struct {
     size_t password_count;
     log_level_t log_level;
     
-    int dns_timeout;
-    int dns_cache_ttl;
-    int connect_timeout;
+    int dns_timeout, dns_workers;
+    int dns_cache_ttl, dns_cache_size, dns_negative_ttl;
+    int dial_timeout, connect_timeout;
     int handshake_timeout;
     int idle_timeout;
     int udp_timeout;
@@ -124,7 +126,8 @@ typedef struct {
     } ssl;
     
     struct {
-        bool prefer_ipv4;
+        bool prefer_ipv4, happy_eyeballs;
+        int happy_eyeballs_delay;
         bool no_delay;
         bool keep_alive;
         bool reuse_port;
@@ -143,6 +146,7 @@ typedef enum {
     CONN_STATE_UDP_TUNNEL,
     CONN_STATE_TROJAN_HEADER,
     CONN_STATE_RESOLVING,
+    CONN_STATE_RACING,
     CONN_STATE_CONNECTING,
     CONN_STATE_PROXYING,
     CONN_STATE_CLOSING
@@ -206,9 +210,11 @@ typedef struct connection {
     int fd;
     conn_type_t type;
     conn_state_t state;
-    int64_t activity_ms;
-    uint64_t tls_started_us;
+    int64_t activity_ms, dial_deadline_ms;
+    uint64_t tls_started_us, dial_started_us;
     struct dial *dial;
+    struct connection *race_owner; /* Only for temporary TCP candidates. */
+    unsigned candidate;
     config_t *config;
     unsigned preconnect_slot; /* One-based; zero for normal connections. */
     bool inbound;
@@ -232,7 +238,9 @@ typedef struct {
 } latency_t;
 
 typedef struct {
-    latency_t dns, connect, tls;
+    latency_t dns, dns_queue, connect, tls, dial;
+    uint64_t dial_started, dial_active;
+    uint64_t dns_lookups, dns_cache_checks, dns_queued_total;
     uint64_t connect_attempts, connect_timeouts, tcp_active;
     uint64_t sampled_us, window_us, cpu_us, accepted, up, down;
     uint64_t cpu_bp, accepts_milli_s, up_bps, down_bps;
@@ -248,6 +256,7 @@ typedef struct {
     connection_t *retired;
     uint8_t *spare_buffer;
     struct resolver *resolver;
+    struct dial *race_first, *race_last;
     struct control *control;
     pid_t web_pid;
     int64_t started_ms;
@@ -258,7 +267,7 @@ typedef struct {
     int active_connections;
     int udp_sessions;
     int64_t next_expiry_ms;
-    uint64_t accepted, rejected, timeouts, sweeps;
+    uint64_t accepted, rejected, timeouts, dial_timeouts, sweeps;
     uint64_t upstream_bytes, downstream_bytes;
     uint64_t udp_frames_in, udp_frames_out;
     int peak_connections;
@@ -274,8 +283,12 @@ typedef struct {
     uint64_t verify_expired, verify_future, verify_name, verify_other, peer_expiring;
     uint64_t tfo_attempts, tfo_fallbacks, tfo_syn_data;
     bool tfo_listener;
-    uint64_t dns_queries, dns_hits, dns_failed, dns_timeouts, dns_full;
+    uint64_t dns_queries, dns_hits, dns_failed, dns_timeouts, dns_full, dns_merged, dns_waiters;
+    uint64_t dns_cached, dns_negative_hits, dns_evictions, dns_expired;
+    uint64_t dns_submit_failed;
+    unsigned dns_running;
     uint64_t connect_failed, connect_retries, fd_pauses, udp_rejected;
+    uint64_t connect_ipv4, connect_ipv6, connect_parallel, connect_cancelled;
     uint64_t reloads, reload_failed;
     struct {
         connection_t *slots[MAX_PRECONNECT];
@@ -380,10 +393,17 @@ int accept_inbound(server_context_t *ctx, struct sockaddr *addr, socklen_t *len)
 int resolver_init(server_context_t *ctx);
 void resolver_cleanup(server_context_t *ctx);
 void resolver_dispatch(server_context_t *ctx);
+unsigned resolver_queue_depth(const server_context_t *ctx);
 void resolver_flush(server_context_t *ctx);
+void resolver_expire(server_context_t *ctx, int64_t now);
 void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port);
+bool dial_expire(server_context_t *ctx, connection_t *conn, int64_t now);
 void dial_retry(server_context_t *ctx, connection_t *conn);
 void dial_connected(server_context_t *ctx, connection_t *conn);
+void dial_complete(server_context_t *ctx, connection_t *conn);
+connection_t *race_result(server_context_t *ctx, connection_t *attempt, bool success);
+int64_t race_wait(server_context_t *ctx, int64_t now, int64_t wait);
+void race_tick(server_context_t *ctx, int64_t now);
 void dial_cancel(server_context_t *ctx, connection_t *conn);
 /* Registration takes ownership even on failure. */
 int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events);

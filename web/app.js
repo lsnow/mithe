@@ -122,12 +122,29 @@ function monitoring(r, p, mode) {
   });
   const client = mode === 'client';
   metrics(el('performance'),Object.entries({dns:'DNS 平均',connect:'建连平均',tls:'TLS 平均',resumed:client ? 'TLS 恢复命中率' : 'TLS 恢复占比',
-    fail:'建连失败率',timeout:'拨号超时率',tlsFail:'TLS 失败率',pool:'预连接命中率'}),{
+    fail:'建连失败率',timeout:'TCP 尝试超时率',tlsFail:'TLS 失败率',pool:'预连接命中率'}),{
     dns:latency(p.dns_avg_us),connect:latency(p.connect_avg_us),tls:latency(p.tls_avg_us),
     resumed:percent(client ? p.tls_offer_hit_bp : p.tls_resumed_bp),
     fail:percent(p.connect_failure_bp),timeout:percent(p.connect_timeout_bp),tlsFail:percent(p.tls_failure_bp),pool:percent(p.preconnect_hit_bp)
   });
-  el('performance').title = '耗时按成功操作累计，DNS 不含缓存；建连计入重试，超时按拨号尝试计算。无样本显示 —。';
+  el('performance').title = '耗时按成功操作累计，DNS 含排队、不含缓存；建连计入重试，TCP 超时按单次尝试计算。无样本显示 —。';
+  metrics(el('dnsCache'), Object.entries({size:'条目 / 容量',hit:'命中率',dns_hits:'正向命中',dns_negative_hits:'否定命中',
+    dns_evictions:'容量淘汰',dns_expired:'过期回收',dns_merged:'合并请求',merge:'合并占比'}), {
+    ...p, size:`${p.dns_cached ?? '—'} / ${p.dns_cache_size ?? '—'}`,
+    hit:percent(p.dns_cache_hit_bp), merge:percent(p.dns_merge_bp)
+  });
+  el('dnsCache').title = '命中率含正向和否定命中，按实际缓存检查次数计算。合并占比以全部域名请求为分母，不含数字 IP。';
+  metrics(el('dnsQueue'), Object.entries({workers:'运行 / 线程',dns_queued:'排队任务',dns_waiters:'等待请求',dns_queries:'实际查询',
+    dns_queued_total:'累计排队',delay:'平均等待',dns_full:'队列满',dns_timeouts:'解析超时'}), {
+    ...p, workers:`${p.dns_running ?? '—'} / ${p.dns_workers ?? '—'}`, delay:latency(p.dns_queue_avg_us)
+  });
+  el('dnsQueue').title = '平均等待仅统计经过排队且已提交给线程的任务。多个请求可以共用一次查询。';
+  metrics(el('dial'), Object.entries({dial_active:'正在拨号',dial_samples:'成功次数',avg:'平均耗时',max:'最长耗时',
+    dial_timeouts:'总超时次数',timeout:'总超时率',connect_ipv4:'IPv4 建连',connect_ipv6:'IPv6 建连',
+    connect_parallel:'并行尝试',connect_cancelled:'取消候选'}), {
+    ...p, avg:latency(p.dial_avg_us), max:latency(p.dial_max_us), timeout:percent(p.dial_timeout_bp)
+  });
+  el('dial').title = '成功拨号耗时含解析、TCP 重试及客户端 TLS 握手，不含预连接空闲时间。总超时率按已结束的拨号计算，含失败和取消。';
 }
 function render(status, s, writable, resources, perf) {
   const seconds = Number(s.uptime_s);
@@ -184,7 +201,7 @@ function disconnect() {
   el('advanced').open = el('allMetrics').open = false;
   el('warning').textContent = el('result').textContent = el('error').textContent = '';
   el('dashboard').hidden = true;
-  for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates','usage','resources','performance','scale']) el(id).replaceChildren();
+  for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates','usage','resources','performance','dnsCache','dnsQueue','dial','scale']) el(id).replaceChildren();
   el('suites').querySelector('dl').replaceChildren();
   for (const id of ['up','down','cpu','rss']) el(id).removeAttribute('points');
   el('login').hidden = false;

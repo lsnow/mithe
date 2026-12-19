@@ -59,12 +59,14 @@ int config_reload(server_context_t *ctx)
     if (next && web_directory && !next->control_socket[0]) {
         strcpy(next->control_socket, old->control_socket);
     }
-    if (!next || next->run_type != old->run_type || next->local_port != old->local_port ||
+    bool workers_changed = next && next->dns_workers != old->dns_workers;
+    if (!next || workers_changed || next->run_type != old->run_type || next->local_port != old->local_port ||
         strcmp(next->local_addr, old->local_addr) || next->tcp.reuse_port != old->tcp.reuse_port ||
         strcmp(next->control_socket, old->control_socket) ||
         (old->run_type == RUN_SERVER && (next->tcp.fast_open != old->tcp.fast_open ||
          (old->tcp.fast_open && next->tcp.fast_open_qlen != old->tcp.fast_open_qlen)))) {
         fprintf(stderr, "reload failed: %s; keeping previous configuration\n",
+                workers_changed ? "dns_workers change requires restart" :
                 next ? "listener or mode change requires restart" : "invalid configuration or TLS credentials");
         config_release(next);
         ctx->reload_failed++;

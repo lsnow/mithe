@@ -14,8 +14,12 @@
     "preconnect_timeout": 5,
     "shutdown_timeout": 2,
     "udp_timeout": 60,
+    "dial_timeout": 15,
     "dns_timeout": 5,
+    "dns_workers": 2,
     "dns_cache_ttl": 60,
+    "dns_cache_size": 256,
+    "dns_negative_ttl": 5,
     "log_level": 1,
     "pool_size": 3,
     "ssl": {
@@ -38,6 +42,9 @@
         "accept_moving_write_buffer": true
     },
     "tcp": {
+        "prefer_ipv4": false,
+        "happy_eyeballs": true,
+        "happy_eyeballs_delay": 250,
         "no_delay": true,
         "keep_alive": true,
         "reuse_port": false,

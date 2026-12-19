@@ -190,6 +190,8 @@ int client_handshake_step(connection_t *conn, server_context_t *ctx)
 
 static void handshake_complete(connection_t *conn, server_context_t *ctx)
 {
+    if (conn->dial_deadline_ms && dial_expire(ctx, conn, monotonic_ms())) return;
+    dial_complete(ctx, conn);
     if (conn->config->tcp.fast_open) {
         record_syn_data(ctx, conn->fd);
     }

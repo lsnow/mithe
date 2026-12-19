@@ -60,6 +60,14 @@ Use PEM CA certificates for this chain only (up to 16 certificates, 1 MiB), not 
 
 In server mode, `remote_addr` and `remote_port` specify the fallback service, not the Trojan listener. This example expects a plain HTTP server on `127.0.0.1:80`.
 
+For dual-stack destinations, `tcp.happy_eyeballs` (default `true`) alternates address families with up to two simultaneous TCP attempts. `tcp.happy_eyeballs_delay` sets the head start in milliseconds (10–2000, default 250). Set `tcp.prefer_ipv4` to `true` to try IPv4 first instead of following resolver order. Disable `tcp.happy_eyeballs` for sequential retries.
+
+`dial_timeout` (default 15 seconds) limits each outbound connection, including DNS queueing, address retries and client TLS negotiation. Set it to `0` to disable only this overall limit. The separate `dns_timeout`, `connect_timeout` and `handshake_timeout` still apply.
+
+Set `dns_workers` to the number of DNS threads per process (1–16, default 2). Changing this setting requires a restart. Up to 128 distinct lookups can be pending; requests for the same name share a lookup.
+
+Both modes share a per-process DNS cache between TCP and UDP. Set `dns_cache_size` (default 256, maximum 4096) and `dns_cache_ttl` (default 60 seconds). Setting either to `0` disables caching. `dns_negative_ttl` caches missing names for 5 seconds by default; set it to `0` to disable only negative caching. Reloading clears the cache.
+
 ### Check and run
 
 Run the commands for your role. The `-t` option checks the configuration and local TLS files without starting the proxy.
@@ -72,6 +80,6 @@ Run the commands for your role. The `-t` option checks the configuration and loc
 ./trojan -t -c server.json && ./trojan -c server.json
 ```
 
-For CLI monitoring, set `control_socket` to an absolute path in a private directory. Use `trojan-ctl -s /path/to/control.sock resources --watch` or replace `resources` with `performance`. Add `--json` for raw values (`_bp` = 0.01%, `accepts_milli_s` = 0.001 connections/s). Rates cover the time since the previous sample, initially since startup. Latencies are cumulative for successful operations.
+For CLI monitoring, set `control_socket` to an absolute path in a private directory. Use `trojan-ctl -s /path/to/control.sock resources --watch` or replace `resources` with `performance`. Add `--json` for raw values (`_bp` = 0.01%, `accepts_milli_s` = 0.001 connections/s). Rates cover the time since the previous sample, initially since startup. Latencies are cumulative for successful operations. `dial_avg_us` includes DNS, TCP retries and client TLS. `dns_cache_hit_bp` counts both positive and negative hits per cache check, excluding numeric addresses and disabled caches.
 
 If `trojan-web` is installed alongside `trojan`, add `--web` to the start command to open the local dashboard. It is read-only unless you also pass `--allow-reload`.

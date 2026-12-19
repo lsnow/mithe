@@ -208,6 +208,8 @@ static int read_tcp(sjson_node *obj, config_t *cfg)
         FLAG(cfg->tcp, fast_open)
         NUMBER(cfg->tcp, fast_open_qlen, 0, INT_MAX)
         FLAG(cfg->tcp, prefer_ipv4)
+        FLAG(cfg->tcp, happy_eyeballs)
+        NUMBER(cfg->tcp, happy_eyeballs_delay, 10, 2000)
         return invalid("unknown tcp option");
     }
     return 0;
@@ -228,13 +230,16 @@ static int parse_config(sjson_node *root, config_t *cfg)
         .run_type = server ? RUN_SERVER : RUN_CLIENT,
         .local_port = server ? 443 : 1080, .remote_port = 443, .target_port = 80,
         .log_level = LOG_INFO, .pool_size = 3, .preconnect_timeout = 5,
-        .dns_timeout = 5, .dns_cache_ttl = 60, .connect_timeout = 10,
+        .dns_timeout = 5, .dns_workers = 2, .dns_cache_ttl = 60, .dns_cache_size = 256,
+        .dns_negative_ttl = 5,
+        .dial_timeout = 15, .connect_timeout = 10,
         .handshake_timeout = 10, .idle_timeout = 300, .udp_timeout = UDP_TIMEOUT,
         .max_connections = 4096, .max_udp_sessions = 256, .shutdown_timeout = 2,
         .ssl = { .verify = true, .verify_hostname = true, .min_version = TLS1_2_VERSION,
                  .reuse_session = true, .session_timeout = 600, .partial_write = true,
                  .accept_moving_write_buffer = true },
-        .tcp = { .no_delay = true, .keep_alive = true, .fast_open_qlen = 20 }
+        .tcp = { .no_delay = true, .keep_alive = true, .fast_open_qlen = 20,
+                 .happy_eyeballs = true, .happy_eyeballs_delay = 250 }
     };
     strcpy(cfg->local_addr, server ? "0.0.0.0" : "127.0.0.1");
     strcpy(cfg->target_addr, "127.0.0.1");
@@ -275,7 +280,11 @@ static int parse_config(sjson_node *root, config_t *cfg)
         NUMBER(*cfg, target_port, 1, 65535)
         NUMBER(*cfg, log_level, LOG_ALL, LOG_OFF)
         NUMBER(*cfg, dns_timeout, 0, INT_MAX)
+        NUMBER(*cfg, dns_workers, 1, MAX_DNS_WORKERS)
         NUMBER(*cfg, dns_cache_ttl, 0, INT_MAX)
+        NUMBER(*cfg, dns_cache_size, 0, 4096)
+        NUMBER(*cfg, dns_negative_ttl, 0, 86400)
+        NUMBER(*cfg, dial_timeout, 0, INT_MAX)
         NUMBER(*cfg, connect_timeout, 0, INT_MAX)
         NUMBER(*cfg, handshake_timeout, 0, INT_MAX)
         NUMBER(*cfg, idle_timeout, 0, INT_MAX)

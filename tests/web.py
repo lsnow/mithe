@@ -98,7 +98,10 @@ with tempfile.TemporaryDirectory() as directory:
             request(route, 405, 'POST', post)
             assert request(route)['data']['pid'] == proc.pid
         assert request('/api/resources')['data']['threads'] >= 1
-        assert 'connect_samples' in request('/api/performance')['data']
+        perf = request('/api/performance')['data']
+        assert {'connect_samples', 'dial_samples', 'dial_timeouts', 'dns_cache_checks', 'dns_queue_samples',
+                'dns_negative_hits', 'connect_ipv6', 'connect_parallel', 'connect_cancelled'} <= perf.keys()
+        assert not {'dns_cache_hit_bp', 'dial_timeout_bp', 'dial_avg_us'} & perf.keys()
         stats = request('/api/stats')['data']
         assert stats['reloads'] == stats['reload_failed'] == 0
         assert {'tfo_attempts', 'tls_ok', 'preconnect_ready', 'tcp_up', 'tls12', 'tls13',

@@ -73,6 +73,8 @@ def check(work):
             p = call(path, b'performance')
             assert p['tcp_active'] == p['udp_active'] == 0 and 'connect_avg_us' not in p
             assert 'preconnect_hit_bp' not in p and 'connect_failure_bp' not in p
+            assert p['dial_started'] == p['dial_active'] == p['dial_samples'] == 0
+            assert not {'dial_avg_us', 'dial_timeout_bp', 'dns_cache_hit_bp', 'dns_merge_bp'} & p.keys()
         startup_failure(work, client_path)
         for cmd in [b'stop', b'reload config.json', b'PING', b'ping\n']:
             call(client_path, cmd, 'unknown_command')
@@ -96,7 +98,14 @@ def check(work):
                 assert p['tcp_active'] == 1 and p['tcp_up_bytes_s'] > 0 and p['accepts_milli_s'] > 0, p
                 assert p['tls_samples'] == p['connect_samples'] == 1 and p['connect_failure_bp'] == 0
                 assert p['tls_max_us'] == p['tls_avg_us'] and p['connect_max_us'] == p['connect_avg_us']
-                assert p['dns_samples'] == int(path == server_path), p
+                assert p['dns_samples'] == p['dns_lookups'] == int(path == server_path), p
+                assert p['dial_started'] == p['dial_samples'] == p['connect_ipv4'] == 1
+                assert p['dial_active'] == p['dial_timeout_bp'] == p['connect_ipv6'] == 0
+                assert p['dial_max_us'] == p['dial_avg_us'] >= p['connect_avg_us']
+                if path == client_path:
+                    assert p['dial_avg_us'] >= p['tls_avg_us'] and 'dns_cache_hit_bp' not in p
+                else:
+                    assert p['dns_cache_hit_bp'] == 0 and p['dial_avg_us'] >= p['dns_avg_us']
                 assert all(isinstance(v, int) and v >= 0 for v in p.values())
             cfg = work / 'client.json'
             config = json.loads(cfg.read_text())
@@ -136,6 +145,7 @@ def check(work):
         p = call(server_path, b'performance')
         assert p['connect_samples'] == p['connect_failed'] == 1 and p['connect_failure_bp'] == 5000, p
         assert p['tcp_active'] == 0 and p['dns_samples'] == 1
+        assert p['dial_started'] == 2 and p['dial_active'] == 0 and p['dial_samples'] == 1
         # Cleanup must not remove a different file at the old pathname.
         server_path.unlink()
         server_path.write_text('replacement')
@@ -167,6 +177,7 @@ def check_monitor(work):
             p = call(path, b'performance')
             assert p['preconnect_hit_bp'] == 10000 and p['tcp_active'] == 1, p
             assert p['tls_samples'] == 2 and p['tls_resumed_bp'] == 5000, p
+            assert p['dial_started'] == p['dial_samples'] == 2 and p['dial_active'] == 0
             assert p['tls_offer_hit_bp'] == 10000 and p['window_ms'] >= 1000, p
             for key in ('tcp_up_bytes_s', 'tcp_down_bytes_s'):
                 assert abs(p[key] * p['window_ms'] / 1000 - 1048576) < 2048, p

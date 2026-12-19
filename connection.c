@@ -53,6 +53,16 @@ void connection_close(connection_t *conn, server_context_t *ctx)
     if (!conn || conn->state == CONN_STATE_CLOSING) {
         return;
     }
+    /* Candidate sockets borrow the owner's configuration and are not linked
+     * into ctx->connections. Fatal TLS/watch errors abort the logical dial. */
+    if (conn->race_owner) {
+        connection_close(conn->race_owner, ctx);
+        return;
+    }
+    if (conn->dial_started_us) {
+        ctx->monitor.dial_active--;
+        conn->dial_started_us = 0;
+    }
     if (conn->preconnect_slot) {
         preconnect_closed(ctx, conn);
     }

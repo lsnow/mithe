@@ -83,7 +83,16 @@ int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool j
         { "verify_name_enabled", ctx->config->run_type == RUN_CLIENT && ctx->config->ssl.verify &&
                                  ctx->config->ssl.verify_hostname },
         COUNTER(fallbacks), COUNTER(dns_queries), COUNTER(dns_hits), COUNTER(dns_failed),
-        COUNTER(dns_timeouts), COUNTER(dns_full), COUNTER(connect_failed), COUNTER(connect_retries),
+        COUNTER(dns_timeouts), COUNTER(dns_full), COUNTER(dns_merged), COUNTER(dns_waiters),
+        COUNTER(dns_cached), COUNTER(dns_negative_hits), COUNTER(dns_evictions), COUNTER(dns_expired),
+        { "dns_workers", ctx->config->dns_workers }, COUNTER(dns_running),
+        { "dns_queued", resolver_queue_depth(ctx) }, { "dns_capacity", DNS_PENDING },
+        COUNTER(dns_submit_failed), { "dns_lookups", ctx->monitor.dns_lookups },
+        { "dns_cache_checks", ctx->monitor.dns_cache_checks },
+        { "dns_queued_total", ctx->monitor.dns_queued_total },
+        { "dial_started", ctx->monitor.dial_started }, { "dial_active", ctx->monitor.dial_active },
+        COUNTER(connect_failed), COUNTER(connect_retries), COUNTER(dial_timeouts),
+        COUNTER(connect_ipv4), COUNTER(connect_ipv6), COUNTER(connect_parallel), COUNTER(connect_cancelled),
         COUNTER(fd_pauses), COUNTER(udp_rejected), COUNTER(reloads), COUNTER(reload_failed),
         COUNTER(tfo_listener), COUNTER(tfo_attempts), COUNTER(tfo_fallbacks), COUNTER(tfo_syn_data),
         { "preconnect_ready", ctx->preconnect.ready },
@@ -202,7 +211,8 @@ int connection_register(server_context_t *ctx, connection_t *conn, uint32_t even
 int connection_watch(server_context_t *ctx, connection_t *conn, uint32_t events)
 {
     if (conn->fd != ctx->listen_fd) {
-        connection_start_timer(ctx, conn);
+        if (conn->race_owner) conn->activity_ms = monotonic_ms();
+        else connection_start_timer(ctx, conn);
         events |= EPOLLRDHUP;
         /* Urgent data can interrupt a plain TCP read before the queue is empty. */
         if ((conn->type == CONN_TYPE_CLIENT) == conn->inbound) {
@@ -246,6 +256,13 @@ static void expire_connections(server_context_t *ctx, int64_t now)
         }
         int seconds = timeout_seconds(conn->config, conn->state);
         int64_t deadline = conn->activity_ms + (int64_t)seconds * 1000;
+        if (conn->dial_deadline_ms && now >= conn->dial_deadline_ms) {
+            if (next && next == conn->peer) next = next->next;
+            dial_expire(ctx, conn, now);
+            continue;
+        }
+        /* Keep the same deadline even when a per-address timeout starts a retry. */
+        schedule_expiry(ctx, conn->dial_deadline_ms);
         if (seconds && now >= deadline) {
             if (conn->state != CONN_STATE_PRECONNECTED) {
                 ctx->timeouts++;
@@ -330,6 +347,7 @@ int epoll_loop_run(server_context_t *ctx)
         if (deadline && wait > deadline - before) {
             wait = deadline - before;
         }
+        if (ctx->race_first) wait = race_wait(ctx, monotonic_ms(), wait);
         int nfds = epoll_wait(ctx->epoll_fd, events, MAX_EVENTS, wait > 0 ? (int)wait : 0);
         if (nfds < 0 && errno != EINTR) {
             LOG_ERROR("epoll_wait: %s", strerror(errno));
@@ -349,6 +367,8 @@ int epoll_loop_run(server_context_t *ctx)
             if (conn->state == CONN_STATE_CLOSING) {
                 continue;
             }
+            /* A ready socket must not win against an already expired dial. */
+            if (conn->dial_deadline_ms && dial_expire(ctx, conn, monotonic_ms())) continue;
             if (conn->state == CONN_STATE_UDP_TUNNEL) {
                 udp_process(ctx, conn);
                 continue;
@@ -359,11 +379,16 @@ int epoll_loop_run(server_context_t *ctx)
                 if (getsockopt(conn->fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error ||
                     (events[i].events & (EPOLLERR | EPOLLHUP))) {
                     log_msg(LOG_ALL, "TCP connect failed: %s", error ? strerror(error) : "socket error");
-                    dial_retry(ctx, conn);
+                    if (conn->race_owner) race_result(ctx, conn, false);
+                    else dial_retry(ctx, conn);
                     continue;
                 }
                 if (!(events[i].events & EPOLLOUT)) {
                     continue;
+                }
+                if (conn->race_owner) {
+                    conn = race_result(ctx, conn, true);
+                    if (!conn) continue;
                 }
                 dial_connected(ctx, conn);
             }
@@ -386,7 +411,9 @@ int epoll_loop_run(server_context_t *ctx)
             control_dispatch(ctx);
         }
         int64_t now = monotonic_ms();
+        if (ctx->race_first) race_tick(ctx, now);
         if (now >= sweep) {
+            if (ctx->dns_cached) resolver_expire(ctx, now);
             if (ctx->web_pid > 0) {
                 web_child_check(ctx);
             }

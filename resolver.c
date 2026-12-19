@@ -1,60 +1,60 @@
-#include "trojan.h"
+#include "dial.h"
 #include "udp.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
-#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
+#include <sys/queue.h>
 #include <unistd.h>
 
-#define DNS_WORKERS 2
-#define DNS_PENDING 128
-#define DNS_CACHE 64
-#define DNS_ADDRESSES 16
+#define DNS_BUCKETS 512
 
 typedef struct {
     uint64_t id;
-    int64_t deadline;
     char host[256];
 } query_t;
 
 typedef struct {
-    unsigned count;
-    struct sockaddr_storage addr[DNS_ADDRESSES];
-} addresses_t;
-
-typedef struct {
     uint64_t id;
+    bool not_found;
     addresses_t addresses;
 } answer_t;
 
-typedef struct {
-    char host[256];
+/* All entries share one LRU. Separate insertion queues keep expiry ordered
+ * for the two fixed TTLs, even when a hit moves an entry in the LRU. */
+typedef struct cache_entry {
+    LIST_ENTRY(cache_entry) bucket;
+    TAILQ_ENTRY(cache_entry) recent;
+    TAILQ_ENTRY(cache_entry) expiry;
     int64_t expires;
-    addresses_t addresses;
+    char host[256];
+    unsigned count; /* Zero only for EAI_NONAME. */
+    struct sockaddr_storage addr[];
 } cache_entry_t;
 
-struct dial {
-    uint64_t started_us;
-    query_t query;
-    addresses_t addresses;
-    unsigned next;
-    uint16_t port;
-};
+TAILQ_HEAD(cache_queue, cache_entry);
+
+typedef struct {
+    uint64_t id, started_us;
+    struct dial *head;
+    bool in_flight; /* Reserve the slot until the worker replies, even after cancellation. */
+} pending_t;
 
 struct resolver {
     int channel[2];
-    pthread_t workers[DNS_WORKERS];
-    int started;
+    pthread_t workers[MAX_DNS_WORKERS];
+    unsigned started;
+    int64_t next_full_warning_ms;
     uint64_t serial;
-    connection_t *pending[DNS_PENDING];
-    cache_entry_t cache[DNS_CACHE];
-    unsigned cursor;
+    pending_t pending[DNS_PENDING];
+    LIST_HEAD(cache_bucket, cache_entry) buckets[DNS_BUCKETS];
+    struct cache_queue lru, expiry[2];
 };
 
-/* Only fixed-size messages cross threads. No worker holds a connection pointer. */
+/* A job has no single waiter's deadline: later arrivals can still use its
+ * answer after the original requester times out. Only the loop owns waiters. */
 static void *resolve_worker(void *arg)
 {
     int fd = *(int *)arg;
@@ -68,12 +68,11 @@ static void *resolve_worker(void *arg)
         if (n != sizeof(q)) {
             break;
         }
-        if (q.deadline && monotonic_ms() >= q.deadline) {
-            continue;
-        }
         answer_t answer = { .id = q.id };
         struct addrinfo *list = NULL;
-        if (getaddrinfo(q.host, NULL, &hints, &list) == 0) {
+        int result = getaddrinfo(q.host, NULL, &hints, &list);
+        answer.not_found = result == EAI_NONAME;
+        if (result == 0) {
             addresses_t *a = &answer.addresses;
             for (struct addrinfo *ai = list; ai && a->count < DNS_ADDRESSES; ai = ai->ai_next) {
                 if ((ai->ai_family == AF_INET || ai->ai_family == AF_INET6) &&
@@ -99,24 +98,35 @@ void resolver_cleanup(server_context_t *ctx)
     if (!r) {
         return;
     }
+    /* Wake all blocked readers and writers before joining. A worker already
+     * inside getaddrinfo must return before its shared channel can be freed. */
     shutdown(r->channel[1], SHUT_RDWR);
-    for (int i = 0; i < r->started; i++) {
-        pthread_join(r->workers[i], NULL);
+    for (unsigned i = 0; i < r->started; i++) {
+        int rc = pthread_join(r->workers[i], NULL);
+        if (rc) LOG_ERROR("Cannot join DNS worker %u: %s", i + 1, strerror(rc));
     }
+    ctx->dns_running = 0;
     close(r->channel[0]);
     close(r->channel[1]);
+    resolver_flush(ctx);
     free(r);
     ctx->resolver = NULL;
 }
 
 int resolver_init(server_context_t *ctx)
 {
+    unsigned count = ctx->config->dns_workers;
+    if (!count || count > MAX_DNS_WORKERS) return -1;
     struct resolver *r = calloc(1, sizeof(*r));
     if (!r || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, r->channel) < 0) {
+        LOG_ERROR("Cannot initialize DNS channel: %s", strerror(errno));
         free(r);
         return -1;
     }
     ctx->resolver = r;
+    TAILQ_INIT(&r->lru);
+    TAILQ_INIT(&r->expiry[0]);
+    TAILQ_INIT(&r->expiry[1]);
     struct epoll_event ev = { .events = EPOLLIN, .data.ptr = NULL };
     if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_ADD, r->channel[0], &ev) < 0) {
         resolver_cleanup(ctx);
@@ -129,169 +139,229 @@ int resolver_init(server_context_t *ctx)
     sigaddset(&blocked, SIGTERM);
     sigaddset(&blocked, SIGUSR1);
     sigaddset(&blocked, SIGHUP);
-    if (pthread_sigmask(SIG_BLOCK, &blocked, &saved)) {
+    int rc = pthread_sigmask(SIG_BLOCK, &blocked, &saved);
+    if (rc) {
+        LOG_ERROR("Cannot block DNS worker signals: %s", strerror(rc));
         resolver_cleanup(ctx);
         return -1;
     }
-    for (; r->started < DNS_WORKERS; r->started++) {
-        if (pthread_create(&r->workers[r->started], NULL, resolve_worker, &r->channel[1])) {
+    for (; r->started < count; r->started++) {
+        rc = pthread_create(&r->workers[r->started], NULL, resolve_worker, &r->channel[1]);
+        if (rc) {
+            LOG_ERROR("Cannot start DNS worker %u/%u: %s", r->started + 1, count, strerror(rc));
             break;
         }
     }
-    pthread_sigmask(SIG_SETMASK, &saved, NULL);
-    if (r->started != DNS_WORKERS) {
+    int restore = pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    if (restore) LOG_ERROR("Cannot restore event loop signal mask: %s", strerror(restore));
+    if (rc || restore) {
         resolver_cleanup(ctx);
         return -1;
     }
     return 0;
 }
 
+static struct cache_bucket *cache_bucket(struct resolver *r, const char *host)
+{
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)host; *p; p++) {
+        hash = (hash ^ *p) * 16777619u;
+    }
+    return &r->buckets[hash % DNS_BUCKETS];
+}
+
+static void cache_remove(server_context_t *ctx, cache_entry_t *entry)
+{
+    struct resolver *r = ctx->resolver;
+    LIST_REMOVE(entry, bucket);
+    TAILQ_REMOVE(&r->lru, entry, recent);
+    TAILQ_REMOVE(&r->expiry[entry->count == 0], entry, expiry);
+    ctx->dns_cached--;
+    free(entry);
+}
+
 void resolver_flush(server_context_t *ctx)
 {
-    memset(ctx->resolver->cache, 0, sizeof(ctx->resolver->cache));
+    cache_entry_t *entry;
+    while ((entry = TAILQ_FIRST(&ctx->resolver->lru))) {
+        cache_remove(ctx, entry);
+    }
+}
+
+void resolver_expire(server_context_t *ctx, int64_t now)
+{
+    for (unsigned i = 0; i < 2; i++) {
+        cache_entry_t *entry;
+        while ((entry = TAILQ_FIRST(&ctx->resolver->expiry[i])) && entry->expires <= now) {
+            cache_remove(ctx, entry);
+            ctx->dns_expired++;
+        }
+    }
+}
+
+/* 1: positive, -1: cached missing name, 0: miss. Never extend TTL on hit. */
+static int cache_lookup(server_context_t *ctx, struct dial *d, int64_t now)
+{
+    struct resolver *r = ctx->resolver;
+    cache_entry_t *entry;
+    LIST_FOREACH(entry, cache_bucket(r, d->host), bucket) {
+        if (strcmp(entry->host, d->host)) continue;
+        if (entry->expires <= now) {
+            cache_remove(ctx, entry);
+            ctx->dns_expired++;
+            return 0;
+        }
+        TAILQ_REMOVE(&r->lru, entry, recent);
+        TAILQ_INSERT_TAIL(&r->lru, entry, recent);
+        if (!entry->count) {
+            ctx->dns_negative_hits++;
+            return -1;
+        }
+        ctx->dns_hits++;
+        d->addresses.count = entry->count;
+        memcpy(d->addresses.addr, entry->addr, entry->count * sizeof(entry->addr[0]));
+        return 1;
+    }
+    return 0;
+}
+
+/* In-flight merging guarantees one producer per name and generation. */
+static void cache_store(server_context_t *ctx, const char *host, const answer_t *answer, int64_t now)
+{
+    const config_t *cfg = ctx->config;
+    unsigned count = answer->addresses.count;
+    int ttl = answer->not_found ? cfg->dns_negative_ttl : cfg->dns_cache_ttl;
+    if (!cfg->dns_cache_size || !cfg->dns_cache_ttl || !ttl || (!count && !answer->not_found)) return;
+
+    struct resolver *r = ctx->resolver;
+    size_t bytes = count * sizeof(struct sockaddr_storage);
+    cache_entry_t *entry = malloc(sizeof(*entry) + bytes);
+    if (!entry) return; /* Cache pressure must not fail an otherwise valid lookup. */
+    strcpy(entry->host, host);
+    entry->expires = now + (int64_t)ttl * 1000;
+    entry->count = count;
+    if (count) memcpy(entry->addr, answer->addresses.addr, bytes);
+
+    resolver_expire(ctx, now);
+    if (ctx->dns_cached >= (unsigned)cfg->dns_cache_size) {
+        cache_remove(ctx, TAILQ_FIRST(&r->lru));
+        ctx->dns_evictions++;
+    }
+    struct cache_bucket *bucket = cache_bucket(r, host);
+    LIST_INSERT_HEAD(bucket, entry, bucket);
+    TAILQ_INSERT_TAIL(&r->lru, entry, recent);
+    TAILQ_INSERT_TAIL(&r->expiry[count == 0], entry, expiry);
+    ctx->dns_cached++;
+}
+
+/* Intrusive links let cancellation detach any waiter in constant time. */
+static void attach(server_context_t *ctx, pending_t *job, struct dial *d)
+{
+    d->waiting_next = job->head;
+    d->waiting_link = &job->head;
+    if (job->head) job->head->waiting_link = &d->waiting_next;
+    job->head = d;
+    ctx->dns_waiters++;
+}
+
+static void detach(server_context_t *ctx, struct dial *d)
+{
+    if (!d->waiting_link) return;
+    *d->waiting_link = d->waiting_next;
+    if (d->waiting_next) d->waiting_next->waiting_link = d->waiting_link;
+    d->waiting_link = NULL;
+    d->waiting_next = NULL;
+    ctx->dns_waiters--;
 }
 
 void dial_cancel(server_context_t *ctx, connection_t *conn)
 {
-    if (!conn->dial) {
-        return;
-    }
-    uint64_t id = conn->dial->query.id;
-    if (id && ctx->resolver->pending[id % DNS_PENDING] == conn) {
-        ctx->resolver->pending[id % DNS_PENDING] = NULL;
-    }
+    if (!conn->dial) return;
+    detach(ctx, conn->dial);
+    race_cancel(ctx, conn->dial);
     free(conn->dial);
     conn->dial = NULL;
 }
 
-static bool enable_client_tfo(server_context_t *ctx, int fd)
+unsigned resolver_queue_depth(const server_context_t *ctx)
 {
-    ctx->tfo_attempts++;
-#ifdef TCP_FASTOPEN_CONNECT
-    int on = 1;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &on, sizeof(on)) == 0) {
-        return true;
+    unsigned queued = 0;
+    if (!ctx->resolver) return 0;
+    for (unsigned i = 0; i < DNS_PENDING; i++) {
+        const pending_t *job = &ctx->resolver->pending[i];
+        if (job->head && !job->in_flight) queued++;
     }
-#else
-    (void)fd;
-#endif
-    ctx->tfo_fallbacks++;
-    if (ctx->tfo_fallbacks == 1) {
-        LOG_WARN("TCP_FASTOPEN_CONNECT unavailable; using ordinary TCP");
-    }
-    return false;
+    return queued;
 }
 
-/* An SSL object can exist during the dial only for a deferred Fast Open.
- * Retry this address once on a fresh socket without TFO or pending TLS state. */
-static void discard_fast_open(server_context_t *ctx, connection_t *conn)
-{
-    SSL_free(conn->ssl);
-    conn->ssl = NULL;
-    close(conn->fd);
-    conn->fd = -1;
-    conn->dial->next--;
-    ctx->tfo_fallbacks++;
-}
-
-void dial_connected(server_context_t *ctx, connection_t *conn)
-{
-    latency_record(&ctx->monitor.connect, conn->dial->started_us);
-    dial_cancel(ctx, conn);
-}
-
-void dial_retry(server_context_t *ctx, connection_t *conn)
-{
-    struct dial *d = conn->dial;
-    /* One logical dial includes retries, but excludes DNS resolution. */
-    if (conn->state == CONN_STATE_RESOLVING) d->started_us = monotonic_us();
-    if (conn->config->tcp.prefer_ipv4 && !d->next && d->addresses.count > 1) {
-        /* Apply preference only to this TCP dial, never to the shared DNS cache. */
-        addresses_t ordered = {0};
-        for (int pass = 0; pass < 2; pass++) {
-            int family = pass ? AF_INET6 : AF_INET;
-            for (unsigned i = 0; i < d->addresses.count; i++) {
-                if (d->addresses.addr[i].ss_family == family) {
-                    ordered.addr[ordered.count++] = d->addresses.addr[i];
-                }
-            }
-        }
-        d->addresses = ordered;
-    }
-    bool retry_plain = conn->ssl != NULL;
-    if (conn->fd >= 0) {
-        epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
-        if (retry_plain) {
-            discard_fast_open(ctx, conn);
-        } else {
-            close(conn->fd);
-            conn->fd = -1;
-        }
-    }
-    while (d->next < d->addresses.count) {
-        bool try_tfo = !retry_plain && conn->type == CONN_TYPE_CLIENT && conn->config->tcp.fast_open;
-        if (d->next && !retry_plain) {
-            ctx->connect_retries++;
-        }
-        retry_plain = false;
-        struct sockaddr_storage addr = d->addresses.addr[d->next++];
-        socklen_t len;
-        if (addr.ss_family == AF_INET) {
-            ((struct sockaddr_in *)&addr)->sin_port = htons(d->port);
-            len = sizeof(struct sockaddr_in);
-        } else {
-            ((struct sockaddr_in6 *)&addr)->sin6_port = htons(d->port);
-            len = sizeof(struct sockaddr_in6);
-        }
-        int fd = socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd < 0) {
-            continue;
-        }
-        bool tfo = try_tfo && enable_client_tfo(ctx, fd);
-        conn->fd = fd;
-        ctx->monitor.connect_attempts++;
-        int rc = connect(fd, (struct sockaddr *)&addr, len);
-        if (rc < 0 && errno != EINPROGRESS) {
-            if (tfo) {
-                discard_fast_open(ctx, conn);
-                retry_plain = true;
-            } else {
-                close(fd);
-                conn->fd = -1;
-            }
-            continue;
-        }
-        conn->state = CONN_STATE_CONNECTING;
-        if (tfo && rc == 0) {
-            /* With a cached cookie Linux defers the SYN until the first write.
-             * Generate ClientHello now, not after waiting for EPOLLOUT. Keep
-             * the dial and connect timer until SO_ERROR confirms completion. */
-            if (client_handshake_step(conn, ctx) < 0) {
-                discard_fast_open(ctx, conn);
-                retry_plain = true;
-                continue;
-            }
-            if (conn->state == CONN_STATE_CLOSING) {
-                return;
-            }
-        }
-        connection_watch(ctx, conn, EPOLLIN | EPOLLOUT | EPOLLET);
-        return;
-    }
-    ctx->connect_failed++;
-    LOG_WARN("No reachable address for %s:%u", d->query.host, d->port);
-    connection_close(conn, ctx);
-}
-
-/* 1: numeric or cached, 0: queued, -1: failed. */
-static int lookup(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port)
+/* Keep queued work in the loop until a worker is available. Cancelling the
+ * last waiter then drops the work without sending a stale request to libc. */
+static bool submit(server_context_t *ctx, pending_t *job)
 {
     struct resolver *r = ctx->resolver;
+    query_t q = { .id = job->id };
+    strcpy(q.host, job->head->host);
+    ssize_t n;
+    do {
+        n = send(r->channel[0], &q, sizeof(q), MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n != sizeof(q)) {
+        ctx->dns_submit_failed++;
+        LOG_ERROR("Cannot submit DNS query: %s", n < 0 ? strerror(errno) : "short write");
+        return false;
+    }
+    job->in_flight = true;
+    ctx->dns_running++;
+    ctx->dns_queries++;
+    return true;
+}
+
+static int enqueue(server_context_t *ctx, struct dial *d)
+{
+    struct resolver *r = ctx->resolver;
+    /* The address lookup has no port or transport. Do not share work across
+     * configuration generations, even if the text of the hostname matches. */
+    for (unsigned i = 0; i < DNS_PENDING; i++) {
+        pending_t *job = &r->pending[i];
+        if (job->head && job->head->owner->config == d->owner->config &&
+            !strcmp(job->head->host, d->host)) {
+            attach(ctx, job, d);
+            ctx->dns_merged++;
+            return 0;
+        }
+    }
+    for (unsigned i = 0; i < DNS_PENDING; i++) {
+        uint64_t id = ++r->serial;
+        pending_t *job = &r->pending[id % DNS_PENDING];
+        if (job->head || job->in_flight) continue;
+        *job = (pending_t){ .id = id, .started_us = monotonic_us() };
+        attach(ctx, job, d);
+        if (ctx->dns_running >= r->started) {
+            ctx->monitor.dns_queued_total++;
+        } else if (!submit(ctx, job)) {
+            detach(ctx, d);
+            return -1;
+        }
+        return 0;
+    }
+    ctx->dns_full++;
+    int64_t now = monotonic_ms();
+    if (now >= r->next_full_warning_ms) {
+        LOG_WARN("DNS queue full (%u running, %u pending slots); rejecting new lookup",
+                 ctx->dns_running, (unsigned)DNS_PENDING);
+        r->next_full_warning_ms = now + 1000;
+    }
+    return -1;
+}
+
+int resolver_lookup(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port)
+{
     struct dial *d = conn->dial = calloc(1, sizeof(*d));
-    if (!d || !*host || strlen(host) >= sizeof(d->query.host)) {
+    if (!d || !*host || strlen(host) >= sizeof(d->host)) {
         return -1;
     }
-    strcpy(d->query.host, host);
+    d->owner = conn;
+    strcpy(d->host, host);
     d->port = port;
     struct sockaddr_storage *addr = &d->addresses.addr[0];
     if (inet_pton(AF_INET, host, &((struct sockaddr_in *)addr)->sin_addr) == 1) {
@@ -304,53 +374,25 @@ static int lookup(server_context_t *ctx, connection_t *conn, const char *host, u
         return 1;
     }
     int64_t now = monotonic_ms();
-    for (unsigned i = 0; i < DNS_CACHE; i++) {
-        cache_entry_t *entry = &r->cache[i];
-        if (entry->expires > now && !strcmp(entry->host, host)) {
-            ctx->dns_hits++;
-            d->addresses = entry->addresses;
-            return 1;
-        }
+    /* Count requests before coalescing, not worker submissions. Numeric
+     * addresses, disabled caches and retired generations never probe it. */
+    ctx->monitor.dns_lookups++;
+    if (conn->config == ctx->config && ctx->config->dns_cache_size && ctx->config->dns_cache_ttl) {
+        ctx->monitor.dns_cache_checks++;
+        int hit = ctx->dns_cached ? cache_lookup(ctx, d, now) : 0;
+        if (hit) return hit;
     }
     if (conn->config->dns_timeout) {
-        d->query.deadline = now + (int64_t)conn->config->dns_timeout * 1000;
-        schedule_expiry(ctx, d->query.deadline);
+        d->dns_deadline = now + (int64_t)conn->config->dns_timeout * 1000;
+        schedule_expiry(ctx, d->dns_deadline);
     }
-    for (unsigned i = 0; i < DNS_PENDING; i++) {
-        uint64_t id = ++r->serial;
-        if (!r->pending[id % DNS_PENDING]) {
-            r->pending[id % DNS_PENDING] = conn;
-            d->query.id = id;
-            d->started_us = monotonic_us();
-            if (send(r->channel[0], &d->query, sizeof(d->query), MSG_DONTWAIT | MSG_NOSIGNAL)
-                    == sizeof(d->query)) {
-                ctx->dns_queries++;
-                return 0;
-            }
-            break;
-        }
-    }
-    ctx->dns_full++;
-    LOG_WARN("DNS queue full");
-    return -1;
-}
-
-void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port)
-{
-    conn->state = CONN_STATE_RESOLVING;
-    connection_register(ctx, conn, 0);
-    int rc = lookup(ctx, conn, host, port);
-    if (rc < 0) {
-        connection_close(conn, ctx);
-    } else if (rc > 0) {
-        dial_retry(ctx, conn);
-    }
+    return enqueue(ctx, d);
 }
 
 int udp_lookup(server_context_t *ctx, connection_t *tls, const char *name,
                struct sockaddr_storage *result)
 {
-    int rc = lookup(ctx, tls, name, 0);
+    int rc = resolver_lookup(ctx, tls, name, 0);
     if (rc > 0) {
         *result = tls->dial->addresses.addr[0];
     }
@@ -362,7 +404,7 @@ int udp_lookup(server_context_t *ctx, connection_t *tls, const char *name,
 
 void udp_check_dns(server_context_t *ctx, connection_t *tls, int64_t now)
 {
-    int64_t deadline = tls->dial->query.deadline;
+    int64_t deadline = tls->dial->dns_deadline;
     if (deadline && now >= deadline) {
         ctx->timeouts++;
         ctx->dns_timeouts++;
@@ -373,48 +415,90 @@ void udp_check_dns(server_context_t *ctx, connection_t *tls, int64_t now)
     }
 }
 
+static void deliver(server_context_t *ctx, pending_t *job, const answer_t *answer)
+{
+    const addresses_t *addresses = answer ? &answer->addresses : NULL;
+    /* UDP completion may immediately submit another query, reusing this slot.
+     * Detach the entire list first, retaining O(1) cancellation during callbacks. */
+    struct dial *head = job->head;
+    head->waiting_link = &head;
+    job->head = NULL;
+    uint64_t started_us = job->started_us;
+    int64_t now = monotonic_ms();
+    bool recorded = false;
+    while (head) {
+        struct dial *d = head;
+        connection_t *conn = d->owner;
+        detach(ctx, d);
+        if (dial_expire(ctx, conn, now)) continue;
+        bool expired = d->dns_deadline && now >= d->dns_deadline;
+        if (expired) {
+            ctx->timeouts++;
+            ctx->dns_timeouts++;
+        } else if (answer && !recorded) {
+            recorded = true;
+            if (!addresses->count) {
+                ctx->dns_failed++;
+                LOG_WARN("DNS lookup failed for %s", d->host);
+            } else {
+                latency_record(&ctx->monitor.dns, started_us);
+            }
+            if (conn->config == ctx->config) {
+                cache_store(ctx, d->host, answer, now);
+            }
+        }
+        bool ok = !expired && addresses && addresses->count;
+        if (conn->state == CONN_STATE_UDP_TUNNEL) {
+            dial_cancel(ctx, conn);
+            udp_lookup_done(ctx, conn, ok ? &addresses->addr[0] : NULL);
+        } else if (ok) {
+            d->addresses = *addresses;
+            dial_retry(ctx, conn);
+        } else {
+            connection_close(conn, ctx);
+        }
+    }
+}
+
+static void start_waiting(server_context_t *ctx)
+{
+    struct resolver *r = ctx->resolver;
+    while (ctx->dns_running < r->started) {
+        pending_t *oldest = NULL;
+        int64_t now = monotonic_ms();
+        for (unsigned i = 0; i < DNS_PENDING; i++) {
+            pending_t *job = &r->pending[i];
+            if (job->in_flight || !job->head) continue;
+            /* TCP has a total dial deadline; UDP waiters sharing the same
+             * query only have a DNS deadline. Any live waiter can use it. */
+            const struct dial *d = job->head;
+            while (d && ((d->dns_deadline && now >= d->dns_deadline) ||
+                         (d->owner->dial_deadline_ms && now >= d->owner->dial_deadline_ms))) {
+                d = d->waiting_next;
+            }
+            if (!d) continue;
+            if (!oldest || job->id < oldest->id) oldest = job;
+        }
+        if (!oldest) break;
+        if (submit(ctx, oldest)) {
+            latency_record(&ctx->monitor.dns_queue, oldest->started_us);
+        } else {
+            deliver(ctx, oldest, NULL);
+        }
+    }
+}
+
 void resolver_dispatch(server_context_t *ctx)
 {
     struct resolver *r = ctx->resolver;
     answer_t answer;
     while (recv(r->channel[0], &answer, sizeof(answer), MSG_DONTWAIT) == sizeof(answer)) {
-        connection_t **slot = &r->pending[answer.id % DNS_PENDING];
-        connection_t *conn = *slot;
-        if (!conn || conn->dial->query.id != answer.id) {
-            continue; /* Timed out or closed; this slot may already be reused. */
-        }
-        *slot = NULL;
-        struct dial *d = conn->dial;
-        int64_t now = monotonic_ms();
-        if (!answer.addresses.count || (d->query.deadline && now >= d->query.deadline)) {
-            if (d->query.deadline && now >= d->query.deadline) {
-                ctx->timeouts++;
-                ctx->dns_timeouts++;
-            } else {
-                ctx->dns_failed++;
-            }
-            LOG_WARN("DNS lookup failed or expired for %s", d->query.host);
-            if (conn->state == CONN_STATE_UDP_TUNNEL) {
-                dial_cancel(ctx, conn);
-                udp_lookup_done(ctx, conn, NULL);
-            } else {
-                connection_close(conn, ctx);
-            }
-            continue;
-        }
-        latency_record(&ctx->monitor.dns, d->started_us);
-        if (conn->config == ctx->config && ctx->config->dns_cache_ttl) {
-            cache_entry_t *entry = &r->cache[r->cursor++ % DNS_CACHE];
-            strcpy(entry->host, d->query.host);
-            entry->expires = now + (int64_t)ctx->config->dns_cache_ttl * 1000;
-            entry->addresses = answer.addresses;
-        }
-        if (conn->state == CONN_STATE_UDP_TUNNEL) {
-            dial_cancel(ctx, conn);
-            udp_lookup_done(ctx, conn, &answer.addresses.addr[0]);
-        } else {
-            d->addresses = answer.addresses;
-            dial_retry(ctx, conn);
-        }
+        pending_t *job = &r->pending[answer.id % DNS_PENDING];
+        if (!job->in_flight || job->id != answer.id) continue;
+        job->in_flight = false;
+        if (job->head) deliver(ctx, job, &answer);
+        /* A late reply still returns a worker slot, even after cancellation. */
+        ctx->dns_running--;
+        start_waiting(ctx);
     }
 }
