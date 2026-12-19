@@ -196,6 +196,10 @@ int connection_watch(server_context_t *ctx, connection_t *conn, uint32_t events)
     if (conn->fd != ctx->listen_fd) {
         connection_start_timer(ctx, conn);
         events |= EPOLLRDHUP;
+        /* Urgent data can interrupt a plain TCP read before the queue is empty. */
+        if ((conn->type == CONN_TYPE_CLIENT) == conn->inbound) {
+            events |= EPOLLPRI;
+        }
         int no_delay = conn->config->tcp.no_delay;
         int keep_alive = conn->config->tcp.keep_alive;
         if (setsockopt(conn->fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) < 0 ||

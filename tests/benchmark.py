@@ -21,6 +21,21 @@ def rss_kib(proc):
     raise RuntimeError('RSS unavailable')
 
 
+def relay_cpu_ns(processes):
+    # Linux schedstat reports time actually running on CPU for each epoll thread,
+    # in client/server order. Exclude the Python driver and idle DNS workers.
+    try:
+        return [int(Path(f'/proc/{p.pid}/schedstat').read_text().split()[0]) for p in processes]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def record_cpu(stats, key, processes, start, units):
+    end = relay_cpu_ns(processes)
+    if start and end and all(b > a for a, b in zip(start, end)):
+        stats[key] = [round((b - a) / units / 1000, 3) for a, b in zip(start, end)]
+
+
 def roundtrip(pair, payload):
     source, target = pair
     source.sendall(payload)
@@ -75,17 +90,22 @@ def measure(args, listener, client, processes):
         stats['rss_kib'] = [rss_kib(p) for p in processes]
         stats['rss_growth_kib'] = sum(stats['rss_kib']) - initial
         latencies = []
+        before = relay_cpu_ns(processes)
         for i in range(args.samples):
             start = time.perf_counter_ns()
             roundtrip(pairs[i % len(pairs)], payload)
             latencies.append((time.perf_counter_ns() - start) / 1000)
+        record_cpu(stats, 'echo_cpu_us_per_rtt', processes, before, args.samples)
         latencies.sort()
         stats['echo_p50_us'] = round(statistics.median(latencies), 2)
         stats['echo_p95_us'] = round(latencies[math.ceil(len(latencies) * .95) - 1], 2)
+        stats['echo_p99_us'] = round(latencies[math.ceil(len(latencies) * .99) - 1], 2)
         with ThreadPoolExecutor(max_workers=1) as pool:
             source, target = pairs[0]
-            stats['upload_mib_s'] = bulk(pool, source, target, args.mib)
-            stats['download_mib_s'] = bulk(pool, target, source, args.mib)
+            for name, a, b in [('upload', source, target), ('download', target, source)]:
+                before = relay_cpu_ns(processes)
+                stats[name + '_mib_s'] = bulk(pool, a, b, args.mib)
+                record_cpu(stats, name + '_cpu_us_per_mib', processes, before, args.mib)
         end = time.monotonic() + args.soak
         cycles = 0
         while time.monotonic() < end:

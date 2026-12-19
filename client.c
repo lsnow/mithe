@@ -58,7 +58,7 @@ void client_handle_accept(server_context_t *ctx)
 static void handle_socks5_auth(connection_t *conn, server_context_t *ctx)
 {
     buffer_t *in = &conn->tx_buf;
-    if (!buffer_acquire(ctx, in) || buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT, NULL) < 0) {
+    if (!buffer_acquire(ctx, in) || buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT) < 0) {
         connection_close(conn, ctx);
         return;
     }
@@ -108,7 +108,7 @@ static void start_tunnel(connection_t *conn, server_context_t *ctx);
 static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
 {
     buffer_t *in = &conn->tx_buf;
-    if (!buffer_acquire(ctx, in) || buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT, NULL) < 0) {
+    if (!buffer_acquire(ctx, in) || buffer_read_from_socket(in, conn->fd, SOCKS5_READ_LIMIT) < 0) {
         connection_close(conn, ctx);
         return;
     }
@@ -240,7 +240,7 @@ static void start_tunnel(connection_t *conn, server_context_t *ctx)
     conn->state = local->state = CONN_STATE_PROXYING;
     connection_start_timer(ctx, conn);
     local->activity_ms = conn->activity_ms;
-    connection_relay(conn, ctx, true);
+    connection_relay(conn, ctx, 0);
 }
 
 void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_t events)
@@ -283,7 +283,7 @@ void client_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
             handshake_complete(conn, ctx);
         }
     } else if (conn->state == CONN_STATE_PROXYING) {
-        connection_relay(conn, ctx, false);
+        connection_relay(conn, ctx, events);
     }
     if (conn->state == CONN_STATE_PRECONNECTED && !preconnect_healthy(conn)) {
         connection_close(conn, ctx);

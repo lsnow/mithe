@@ -103,6 +103,21 @@ def check_half_close(client, target):
             assert first.recv(1) == b''
 
 
+def check_read_edges(client, target):
+    # No further write can wake a reader that lost an edge at a record boundary.
+    with tunnel(client, target) as (sock, dest):
+        for src, dst in ((sock, dest), (dest, sock)):
+            for size in (1, 16383, 16384, 16385, 49153):
+                data = os.urandom(size)
+                src.sendall(data)
+                assert receive(dst, size) == data
+            # An urgent byte interrupts ordinary recv without exhausting TCP.
+            src.sendall(b'before')
+            assert src.send(b'!', socket.MSG_OOB) == 1
+            src.sendall(b'after')
+            assert receive(dst, 11) == b'beforeafter'
+
+
 def check_http(client, target, cert, key):
     query = b'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'
     reply = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK'
@@ -453,6 +468,7 @@ def run(directory, target):
         with proxy(directory, 'client', dict(cert=cert, sni='localhost'), server) as (client, cp):
             baseline = [fd_count(p) for p in (sp, cp)]
             check_half_close(client, target)
+            check_read_edges(client, target)
             check_backpressure(client, target)
             check_http(client, target, cert, key)
             payload = os.urandom(65536)

@@ -136,9 +136,12 @@ void buffer_recycle(server_context_t *ctx, buffer_t *buf)
     *buf = (buffer_t){0};
 }
 
-/* Drain one direction to EAGAIN. Never change a pending SSL_write buffer.
- * A writable event on dst resumes the paused read on src. */
-static int relay_drain(connection_t *src, connection_t *dst, server_context_t *ctx)
+static int read_tcp(buffer_t *buf, int fd, size_t limit, bool short_read_ok, bool *drained);
+
+/* Never change a pending SSL_write buffer. A writable event on dst resumes
+ * the paused read on src without a fresh EPOLLIN event. */
+static int relay_drain(connection_t *src, connection_t *dst, server_context_t *ctx,
+                       bool short_read_ok, bool *wrote)
 {
     buffer_t *out = &dst->tx_buf;
     bool drained = false;
@@ -147,7 +150,7 @@ static int relay_drain(connection_t *src, connection_t *dst, server_context_t *c
             int n = dst->ssl ? buffer_write_to_ssl(out, dst->ssl)
                              : buffer_write_to_socket(out, dst->fd);
             if (n > 0) {
-                src->activity_ms = dst->activity_ms = monotonic_ms();
+                *wrote = true;
             }
             if (n < 0 || buffer_avail_read(out)) {
                 return n;
@@ -158,10 +161,10 @@ static int relay_drain(connection_t *src, connection_t *dst, server_context_t *c
             return finish_write(dst);
         }
         if (drained) {
-            return 0; /* The last batch reached EAGAIN before the write. */
+            return 0;
         }
         int n = src->ssl ? buffer_read_from_ssl(out, src->ssl, &drained)
-                         : buffer_read_from_socket(out, src->fd, MAX_BUFFER_SIZE, &drained);
+                         : read_tcp(out, src->fd, MAX_BUFFER_SIZE, short_read_ok, &drained);
         if (n == BUFFER_EOF) {
             src->read_eof = true;
             return finish_write(dst);
@@ -177,24 +180,32 @@ static int relay_drain(connection_t *src, connection_t *dst, server_context_t *c
     }
 }
 
-static int relay_direction(connection_t *src, connection_t *dst, server_context_t *ctx)
+static int relay_direction(connection_t *src, connection_t *dst, server_context_t *ctx,
+                           bool short_read_ok)
 {
     if (!buffer_acquire(ctx, &dst->tx_buf)) {
         return -1;
     }
-    int result = relay_drain(src, dst, ctx);
+    bool wrote = false;
+    int result = relay_drain(src, dst, ctx, short_read_ok, &wrote);
+    /* One clock sample per batch, not per 16 KiB write. */
+    if (wrote) {
+        src->activity_ms = dst->activity_ms = monotonic_ms();
+    }
     buffer_recycle(ctx, &dst->tx_buf);
     return result;
 }
 
-void connection_relay(connection_t *conn, server_context_t *ctx, bool starting)
+void connection_relay(connection_t *conn, server_context_t *ctx, uint32_t events)
 {
     connection_t *peer = conn->peer;
-    /* After startup, the peer's read edge drives the reverse path. Only resume
-     * it here if it was blocked on this socket's write or shutdown. */
+    bool starting = !events;
+    bool readable = events & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLHUP);
+    bool short_read_ok = (events & EPOLLIN) && !(events & (EPOLLPRI | EPOLLRDHUP | EPOLLHUP));
+    /* TLS reads may need a write edge. Plain TCP reads do not. */
     if (!peer || ((starting || buffer_avail_read(&conn->tx_buf) || peer->read_eof) &&
-                  relay_direction(peer, conn, ctx) < 0) ||
-        relay_direction(conn, peer, ctx) < 0 ||
+                  relay_direction(peer, conn, ctx, false) < 0) ||
+        ((starting || readable || conn->ssl) && relay_direction(conn, peer, ctx, short_read_ok) < 0) ||
         (conn->write_closed && peer->write_closed)) {
         connection_close(conn, ctx);
     }
@@ -273,7 +284,12 @@ int create_listening_socket(server_context_t *ctx)
 
 /* High-performance buffer I/O functions */
 
-int buffer_read_from_socket(buffer_t *buf, int fd, size_t limit, bool *drained)
+int buffer_read_from_socket(buffer_t *buf, int fd, size_t limit)
+{
+    return read_tcp(buf, fd, limit, false, NULL);
+}
+
+static int read_tcp(buffer_t *buf, int fd, size_t limit, bool short_read_ok, bool *drained)
 {
     if (limit > MAX_BUFFER_SIZE) {
         return -1;
@@ -284,6 +300,12 @@ int buffer_read_from_socket(buffer_t *buf, int fd, size_t limit, bool *drained)
         if (n > 0) {
             buffer_advance_write(buf, n);
             total_read += n;
+            /* On a normal Linux TCP read edge, a short recv exhausts the
+             * stream (epoll(7)). Other paths must probe for FIN or EAGAIN. */
+            if (short_read_ok && buf->write_pos < limit) {
+                *drained = true;
+                break;
+            }
         } else if (n == 0) {
             return total_read ? total_read : BUFFER_EOF;
         } else {

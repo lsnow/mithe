@@ -366,7 +366,8 @@ void dial_retry(server_context_t *ctx, connection_t *conn);
 void dial_cancel(server_context_t *ctx, connection_t *conn);
 /* Registration takes ownership even on failure. */
 int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events);
-void connection_relay(connection_t *conn, server_context_t *ctx, bool starting);
+/* Events == 0 starts both directions before waiting for the next edge. */
+void connection_relay(connection_t *conn, server_context_t *ctx, uint32_t events);
 void schedule_expiry(server_context_t *ctx, int64_t deadline);
 void connection_start_timer(server_context_t *ctx, connection_t *conn);
 
@@ -409,7 +410,7 @@ void server_cleanup_expired_sessions(void);
 #define BUFFER_EOF (-2)
 bool buffer_acquire(server_context_t *ctx, buffer_t *buf);
 void buffer_recycle(server_context_t *ctx, buffer_t *buf);
-int buffer_read_from_socket(buffer_t *buf, int fd, size_t limit, bool *drained);
+int buffer_read_from_socket(buffer_t *buf, int fd, size_t limit);
 int buffer_write_to_socket(buffer_t *buf, int fd);
 int buffer_read_from_ssl(buffer_t *buf, SSL *ssl, bool *drained);
 int buffer_write_to_ssl(buffer_t *buf, SSL *ssl);

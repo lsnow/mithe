@@ -145,6 +145,6 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         conn->peer->activity_ms = conn->activity_ms;
     }
     if (conn->state == CONN_STATE_PROXYING) {
-        connection_relay(conn, ctx, starting);
+        connection_relay(conn, ctx, starting ? 0 : events);
     }
 }
