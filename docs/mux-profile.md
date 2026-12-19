@@ -1,0 +1,146 @@
+# Isolated mux profiling (23.8.1)
+
+This is an opt-in Linux loopback experiment, not a deployment configuration.
+It does not enable mux in `trojan`. Use a separate Release build with symbols;
+run native timing, cycle sampling, counters and syscall tracing **separately**.
+Do not compare throughput from traced or instrumented runs with native runs.
+
+## Reproduce
+
+From the repository root, choose one build:
+
+```sh
+b=$(mktemp -d)/profile
+CFLAGS='-g -fno-omit-frame-pointer' make -j4 WITH_WEB=0 OBJDIR="$b" \
+    "$b/trojan" "$b/test-mux-transport" "$b/test-mux-profile"
+# Or, using a new build path:
+# meson setup "$b" --buildtype=debugoptimized -Dweb=false
+# meson compile -C "$b" trojan test-mux-transport test-mux-profile
+```
+
+The driver creates temporary certificates, configurations, client, server
+and target sockets. `--streams` counts established logical connections;
+`--connections` controls physical mux slots (default 2, at most 1024 streams
+per slot). Upload/download use only the first pair. Echo rotates a 64-byte
+request/reply across all pairs. After a warm-up it verifies the physical TLS
+handshake count, checks data integrity and waits for FDs to return to baseline.
+The default mux windows are 64 KiB per stream and 1 MiB aggregate. Probes and
+idle transport retirement are off. These examples use a private loopback
+namespace; no host network changes or privilege setting changes are needed.
+
+```sh
+out=$(mktemp -d)
+run() {
+    unshare -U --map-current-user --keep-caps --net sh -ec \
+        'ip link set lo up; exec python3 -B tests/mux_profile.py "$@"' sh "$b" "$@"
+}
+for mode in standard mux; do
+    for n in 1 1000; do
+        run --mode "$mode" --streams "$n" --amount 256
+        run --mode "$mode" --streams "$n" --workload echo --amount 5000
+        run --mode "$mode" --streams "$n" --tool counts --amount 64
+        run --mode "$mode" --streams "$n" --tool counts --workload echo --amount 4000
+    done
+    for mib in 0 32; do
+        run --mode "$mode" --tool strace --amount "$mib" --out "$out/$mode-$mib"
+    done
+done
+run --tool perf --streams 1000 --amount 1024 --out "$out/up"
+run --tool perf --streams 1000 --workload download --amount 512 --out "$out/down"
+run --tool perf --streams 1000 --workload echo --amount 30000 --out "$out/echo"
+perf report --stdio --no-children -i "$out/up/client.data"
+perf annotate --stdio -i "$out/up/server.data" -s mux_endpoint_receive
+```
+
+`--amount` is MiB or complete echoes. Use a **new** `--out` directory for each
+recording. `perf` needs access to the user-space cycles event on the measured
+threads. If unavailable, use native timings and the independent counts build.
+`strace -D -c` launches the two processes under summary-only tracing. It does
+not attach to pre-existing services or dump data buffers.
+
+## Baseline and interpretation
+
+Source `5856711`, Linux x86-64, Ryzen 5 5600X, GCC 16.2.1 with `-O2 -g` and
+`-fno-omit-frame-pointer`, OpenSSL 4.1.1. Native rows are medians of three
+alternating runs (256 MiB upload, 5000 echoes). `cpu_us_per_unit` is main
+thread CPU from `/proc/PID/schedstat`, in client/server order; the table sums
+both for each run before taking the median. Python, DNS workers, setup and
+teardown are excluded. Standard timing uses `trojan`; mux timing uses
+`test-mux-transport`, including its periodic test observer. Values are
+host-specific, not pass/fail thresholds.
+
+| Mode | Streams | Upload MiB/s | CPU µs/MiB | Echoes/s | CPU µs/echo |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard | 1 | 731.98 | 1928 | 12501 | 47.50 |
+| Mux | 1 | 271.55 | 5239 | 12332 | 54.31 |
+| Standard | 1000 | 788.90 | 1954 | 8548 | 73.17 |
+| Mux | 1000 | 205.04 | 7631 | 9029 | 97.39 |
+
+### CPU samples
+
+`perf record` samples user cycles on each main thread after setup, at a fixed
+period of 500003 cycles. Below are self percentages of **all** samples per
+process, including unattributed samples (about 22% for the 1000-stream upload).
+They are not wall-time shares. Inlining can charge a helper to its caller.
+
+| 1000 streams, one uploading 1 GiB | Client | Server |
+| --- | ---: | ---: |
+| `mux_endpoint_output` | 32.47% | 29.26% |
+| `mux_transport_streams` | 9.67% | 7.85% |
+| `mux_endpoint_written` | 8.45% | <1% |
+| `mux_endpoint_receive` | 1.53% | 13.69% |
+
+`perf annotate` places the output hotspot in queue rotation and eligibility
+checks. Even an idle endpoint is removed and reinserted before `prepare`
+checks readiness. The ID comparison and traversal in the inlined `find`
+dominate server receive and client write completion. The 512 MiB download
+reverses these roles: client receive 13.73%, server completion 8.55%. For
+30000 rotating echoes the client also spends 12.39% in `mux_endpoint_expire`.
+The endpoint list is distinct from the already hashed logical stream index.
+
+### Allocation and TLS calls
+
+`test-mux-profile` uses link-time wrappers and two SIGUSR2 snapshots taken
+on the epoll thread. The handler only requests a snapshot. Counters include
+project calls to malloc/calloc/free and TLS/socket APIs, **not** internal
+allocations in shared libraries or kernel memory. `allocated_bytes` is
+cumulative requested storage, not retained RSS. TLS call counts include
+retries; `tls_bytes` counts only successful plaintext writes.
+
+For 64 MiB upload with 1000 streams:
+
+| Client + server | Standard | Mux |
+| --- | ---: | ---: |
+| Successful project allocations / frees | 0 / 0 | 33696 / 33696 |
+| Requested bytes | 0 | 138827520 |
+| TLS write calls (client / server) | 4228 / 0 | 16848 / 3992 |
+| Encoded DATA / WINDOW_UPDATE | 0 / 0 | 16848 / 3992 |
+
+The mux run allocated two 4120-byte blocks per DATA frame across both peers.
+4000 small echoes produced 16000 allocations and as many frees. The current
+TX path copies from the frame scratch buffer into a queue block and then back
+into the encoded frame. The allocation count shows churn, not proof of a leak
+or a measured CPU percentage for copying.
+
+### Syscalls
+
+One stream, both main threads combined. Subtract a matched zero-MiB run from
+32 MiB because summary tracing includes startup and shutdown. Only the six
+selected syscalls are counted. Counts include would-block calls and vary with
+scheduling; tracing itself changes batching.
+
+| Calls | Standard | Mux |
+| --- | ---: | ---: |
+| read / write | 2562 / 2114 | 9299 / 10527 |
+| recvfrom / sendto | 2113 / 2094 | 9207 / 8548 |
+| epoll_wait / epoll_ctl | 798 / 0 | 1676 / 36 |
+| Total | 9681 | 39293 |
+
+### Follow-up
+
+For sparse activity prioritize a ready-only scheduler, direct endpoint ID
+lookup and an opening-only expiry queue. For bulk transfers evaluate removal
+of the TX round trip through a block, larger quanta and TLS batching separately.
+Repeat the same native and diagnostic runs after each change. Preserve the
+credit, fairness, partial-write and shutdown tests. This experiment does not
+measure WAN delay, loss or TCP head-of-line blocking.

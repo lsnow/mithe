@@ -1,6 +1,8 @@
 # TCP multiplexing: design and boundaries
 
 **23.8 adds transport recovery and graceful draining in the isolated build.**
+See [23.8.1 profiling](mux-profile.md) for the local benchmark and hotspot measurements.
+
 `mux.enabled: true` still fails validation, startup and reload. The standard
 executable installs no transport driver and does not link the mux codec,
 stream index or TLS transport. Only `test-mux-transport` installs the driver,
