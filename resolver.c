@@ -37,6 +37,7 @@ typedef struct {
 } cache_entry_t;
 
 struct dial {
+    uint64_t started_us;
     query_t query;
     addresses_t addresses;
     unsigned next;
@@ -193,9 +194,17 @@ static void discard_fast_open(server_context_t *ctx, connection_t *conn)
     ctx->tfo_fallbacks++;
 }
 
+void dial_connected(server_context_t *ctx, connection_t *conn)
+{
+    latency_record(&ctx->monitor.connect, conn->dial->started_us);
+    dial_cancel(ctx, conn);
+}
+
 void dial_retry(server_context_t *ctx, connection_t *conn)
 {
     struct dial *d = conn->dial;
+    /* One logical dial includes retries, but excludes DNS resolution. */
+    if (conn->state == CONN_STATE_RESOLVING) d->started_us = monotonic_us();
     if (conn->config->tcp.prefer_ipv4 && !d->next && d->addresses.count > 1) {
         /* Apply preference only to this TCP dial, never to the shared DNS cache. */
         addresses_t ordered = {0};
@@ -240,6 +249,7 @@ void dial_retry(server_context_t *ctx, connection_t *conn)
         }
         bool tfo = try_tfo && enable_client_tfo(ctx, fd);
         conn->fd = fd;
+        ctx->monitor.connect_attempts++;
         int rc = connect(fd, (struct sockaddr *)&addr, len);
         if (rc < 0 && errno != EINPROGRESS) {
             if (tfo) {
@@ -311,6 +321,7 @@ static int lookup(server_context_t *ctx, connection_t *conn, const char *host, u
         if (!r->pending[id % DNS_PENDING]) {
             r->pending[id % DNS_PENDING] = conn;
             d->query.id = id;
+            d->started_us = monotonic_us();
             if (send(r->channel[0], &d->query, sizeof(d->query), MSG_DONTWAIT | MSG_NOSIGNAL)
                     == sizeof(d->query)) {
                 ctx->dns_queries++;
@@ -391,6 +402,7 @@ void resolver_dispatch(server_context_t *ctx)
             }
             continue;
         }
+        latency_record(&ctx->monitor.dns, d->started_us);
         if (conn->config == ctx->config && ctx->config->dns_cache_ttl) {
             cache_entry_t *entry = &r->cache[r->cursor++ % DNS_CACHE];
             strcpy(entry->host, d->query.host);

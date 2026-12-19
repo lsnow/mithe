@@ -6,6 +6,7 @@ connection.c
 control.c
 crypto.c
 epoll_loop.c
+monitor.c
 log.c
 preconnect.c
 resolver.c

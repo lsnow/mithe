@@ -153,6 +153,7 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
 int client_handshake_step(connection_t *conn, server_context_t *ctx)
 {
     if (!conn->ssl) {
+        conn->tls_started_us = monotonic_us();
         if (setup_tls(conn) < 0) {
             ctx->tls_failed++;
             LOG_ERROR("Cannot initialize client TLS");
@@ -192,6 +193,7 @@ static void handshake_complete(connection_t *conn, server_context_t *ctx)
     if (conn->config->tcp.fast_open) {
         record_syn_data(ctx, conn->fd);
     }
+    latency_record(&ctx->monitor.tls, conn->tls_started_us);
     tls_record_handshake(ctx, conn->ssl);
     if (conn->preconnect_slot) {
         preconnect_ready(ctx, conn);

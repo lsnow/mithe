@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import time
 
-from loopback import BINARY, HOST, certificate, fd_count, proxy, read_stats, receive, tunnel
+from loopback import (BINARY, HOST, associate, certificate, fd_count, proxy, read_stats,
+                      receive, request, tunnel, wait_stats)
 
 
 def connect(path):
@@ -64,6 +65,14 @@ def check(work):
             status = call(path, b'status')
             assert status['pid'] == proc.pid and status['mode'] == mode and status['state'] == 'running'
             assert 'version' in status and status['uptime_s'] >= 0
+            r = call(path, b'resources')
+            assert r['pid'] == proc.pid and r['rss_kib'] > 0 and r['threads'] >= 1, r
+            assert r['virtual_kib'] >= r['rss_kib'] and r['peak_rss_kib'] >= r['rss_kib']
+            assert 0 < r['fds'] <= r['fd_limit'] and r['cpu_us'] >= 0
+            assert r == call(path, b'resources'), 'repeated reads must use the cached sample'
+            p = call(path, b'performance')
+            assert p['tcp_active'] == p['udp_active'] == 0 and 'connect_avg_us' not in p
+            assert 'preconnect_hit_bp' not in p and 'connect_failure_bp' not in p
         startup_failure(work, client_path)
         for cmd in [b'stop', b'reload config.json', b'PING', b'ping\n']:
             call(client_path, cmd, 'unknown_command')
@@ -72,13 +81,23 @@ def check(work):
         target.bind((HOST, 0))
         target.listen()
         target.settimeout(4)
-        with tunnel(client, target) as (a, b):
+        with tunnel(client, target, host='localhost') as (a, b):
             a.sendall(b'hello')
             assert receive(b, 5) == b'hello'
             data = call(client_path, b'stats')
             assert data['active'] == 1 and data['tcp_up'] == 5 and data['reloads'] == 0, data
             line = next(s for s in read_stats(cp, log).splitlines() if s.startswith(b'stats '))
             assert set(data) == {p.split('=')[0] for p in line.decode().split()[1:]}
+            time.sleep(1.05)
+            for path in (client_path, server_path):
+                r = call(path, b'resources')
+                assert r['active'] == 1 and r['rss_per_active_bytes'] == r['rss_kib'] * 1024, r
+                p = call(path, b'performance')
+                assert p['tcp_active'] == 1 and p['tcp_up_bytes_s'] > 0 and p['accepts_milli_s'] > 0, p
+                assert p['tls_samples'] == p['connect_samples'] == 1 and p['connect_failure_bp'] == 0
+                assert p['tls_max_us'] == p['tls_avg_us'] and p['connect_max_us'] == p['connect_avg_us']
+                assert p['dns_samples'] == int(path == server_path), p
+                assert all(isinstance(v, int) and v >= 0 for v in p.values())
             cfg = work / 'client.json'
             config = json.loads(cfg.read_text())
             cfg.write_text('{')
@@ -107,6 +126,16 @@ def check(work):
                 assert all(s.recv(1) == b'' for s in idle)
             assert call(client_path, b'ping') == 'pong'
             assert fd_count(cp) == before
+        with associate(client):
+            assert call(client_path, b'performance')['udp_active'] == 1
+        # A refused loopback dial counts as one failure, not one per retry.
+        with socket.socket() as unused, socket.create_connection((HOST, client), timeout=4) as sock:
+            unused.bind((HOST, 0))
+            request(sock, unused.getsockname()[1])
+            assert receive(sock, 10)[:2] == b'\x05\x00' and sock.recv(1) == b''
+        p = call(server_path, b'performance')
+        assert p['connect_samples'] == p['connect_failed'] == 1 and p['connect_failure_bp'] == 5000, p
+        assert p['tcp_active'] == 0 and p['dns_samples'] == 1
         # Cleanup must not remove a different file at the old pathname.
         server_path.unlink()
         server_path.write_text('replacement')
@@ -114,5 +143,38 @@ def check(work):
     assert server_path.read_text() == 'replacement'
 
 
+def check_monitor(work):
+    cert, key = certificate(work)
+    path = work / 'metrics.sock'
+    with socket.socket() as target, tempfile.TemporaryFile() as log, \
+            proxy(work, 'server', dict(cert=cert, key=key, session_ticket=True)) as (server, _), \
+            proxy(work, 'client', dict(cert=cert, sni='localhost', session_ticket=True), server,
+                  control_socket=str(path), preconnect_size=1, preconnect_timeout=30, stderr=log) as (client, proc):
+        target.bind((HOST, 0))
+        target.listen()
+        target.settimeout(4)
+        wait_stats(proc, log, preconnect_ready=1)
+        first = call(path, b'resources')
+        with tunnel(client, target) as (a, b):
+            chunk = bytes(16384)
+            for _ in range(64):
+                a.sendall(chunk)
+                assert receive(b, len(chunk)) == chunk
+                b.sendall(chunk)
+                assert receive(a, len(chunk)) == chunk
+            wait_stats(proc, log, preconnect_ready=1, preconnect_hits=1)
+            time.sleep(1.05)
+            p = call(path, b'performance')
+            assert p['preconnect_hit_bp'] == 10000 and p['tcp_active'] == 1, p
+            assert p['tls_samples'] == 2 and p['tls_resumed_bp'] == 5000, p
+            assert p['tls_offer_hit_bp'] == 10000 and p['window_ms'] >= 1000, p
+            for key in ('tcp_up_bytes_s', 'tcp_down_bytes_s'):
+                assert abs(p[key] * p['window_ms'] / 1000 - 1048576) < 2048, p
+            r = call(path, b'resources')
+            assert r['cpu_us'] > first['cpu_us'] and r['sample_ms'] > first['sample_ms']
+            assert r['peak_rss_kib'] >= max(first['peak_rss_kib'], r['rss_kib'])
+
+
 with tempfile.TemporaryDirectory() as tmp:
     check(Path(tmp))
+    check_monitor(Path(tmp))

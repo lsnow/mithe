@@ -31,6 +31,10 @@ def check_instance(work, mode, tls):
         assert status['pid'] == proc.pid and status['mode'] == mode
         assert mode in run('-s', path, 'status').stdout
         assert 'preconnect_ready' in run('stats', '-s', path).stdout
+        assert '%' in run('resources', '-s', path).stdout
+        assert 'accepts_per_s' in run('performance', '-s', path).stdout
+        for cmd in ('resources', 'performance'):
+            assert json.loads(run(cmd, '-j', '-s', path).stdout)['data']['pid'] == proc.pid
         config = json.loads(cfg.read_text())
         cfg.write_text('{')
         assert 'reload_failed' in run('-s', path, 'reload', code=3).stderr
@@ -40,13 +44,14 @@ def check_instance(work, mode, tls):
         assert run('-s', path, 'reload').stdout == 'reload successful\n'
         stats = json.loads(run('stats', '-j', '-s', path).stdout)['data']
         assert (stats['reloads'], stats['reload_failed'], stats['limit']) == (1, 2, 37)
-        if mode == 'client':
-            with subprocess.Popen([CTL, '-s', path, 'stats', '--watch', '-i', '1', '--json'],
+        for cmd in (('stats', 'resources') if mode == 'client' else ('performance',)):
+            with subprocess.Popen([CTL, '-s', path, cmd, '--watch', '-i', '1', '--json'],
                                   stdout=subprocess.PIPE, text=True) as watch:
                 try:
                     for _ in range(2):
                         assert select.select([watch.stdout], [], [], 4)[0]
-                        assert json.loads(watch.stdout.readline())['data']['limit'] == 37
+                        data = json.loads(watch.stdout.readline())['data']
+                        assert data['limit'] == 37 if cmd == 'stats' else data['pid'] == proc.pid
                 finally:
                     watch.send_signal(signal.SIGINT)
                     assert watch.wait(timeout=3) == 0

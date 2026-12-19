@@ -41,6 +41,7 @@ void server_handle_accept(server_context_t *ctx)
     }
     SSL_set_accept_state(conn->ssl);
     conn->inbound = true;
+    conn->tls_started_us = monotonic_us();
     conn->state = CONN_STATE_HANDSHAKING;
     connection_register(ctx, conn, EPOLLIN | EPOLLOUT | EPOLLET);
 }
@@ -131,6 +132,7 @@ void server_handle_connection(connection_t *conn, server_context_t *ctx, uint32_
         if (ctx->tfo_listener) {
             record_syn_data(ctx, conn->fd);
         }
+        latency_record(&ctx->monitor.tls, conn->tls_started_us);
         tls_record_handshake(ctx, conn->ssl);
         conn->state = CONN_STATE_TROJAN_HEADER;
     }

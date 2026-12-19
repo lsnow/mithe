@@ -207,6 +207,7 @@ typedef struct connection {
     conn_type_t type;
     conn_state_t state;
     int64_t activity_ms;
+    uint64_t tls_started_us;
     struct dial *dial;
     config_t *config;
     unsigned preconnect_slot; /* One-based; zero for normal connections. */
@@ -227,6 +228,18 @@ typedef struct connection {
 } connection_t;
 
 typedef struct {
+    uint64_t count, total_us, max_us;
+} latency_t;
+
+typedef struct {
+    latency_t dns, connect, tls;
+    uint64_t connect_attempts, connect_timeouts, tcp_active;
+    uint64_t sampled_us, window_us, cpu_us, accepted, up, down;
+    uint64_t cpu_bp, accepts_milli_s, up_bps, down_bps;
+    uint64_t resources_us, rss_kib, peak_rss_kib, virtual_kib, threads, fds, fd_limit, active;
+} monitor_t;
+
+typedef struct {
     int epoll_fd;
     int listen_fd;
     SSL_CTX *ssl_ctx;
@@ -238,6 +251,7 @@ typedef struct {
     struct control *control;
     pid_t web_pid;
     int64_t started_ms;
+    monitor_t monitor;
     connection_t *listener;
     int64_t accept_resume_ms;
     bool listener_failed;
@@ -340,6 +354,12 @@ int trojan_build_header(uint8_t *buf, const char *hash, const char *addr, uint16
 
 /* Epoll loop functions */
 #define STATS_CAPACITY 4096
+typedef struct { const char *key; uint64_t value; } metric_t;
+uint64_t monotonic_us(void);
+void monitor_start(monitor_t *m);
+void latency_record(latency_t *latency, uint64_t started_us);
+int format_metrics(const metric_t *fields, size_t count, char *out, size_t capacity, bool json);
+int monitor_report(server_context_t *ctx, bool resources, char *out, size_t capacity);
 int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool json);
 int control_init(server_context_t *ctx);
 void control_cleanup(server_context_t *ctx);
@@ -363,6 +383,7 @@ void resolver_dispatch(server_context_t *ctx);
 void resolver_flush(server_context_t *ctx);
 void dial_start(server_context_t *ctx, connection_t *conn, const char *host, uint16_t port);
 void dial_retry(server_context_t *ctx, connection_t *conn);
+void dial_connected(server_context_t *ctx, connection_t *conn);
 void dial_cancel(server_context_t *ctx, connection_t *conn);
 /* Registration takes ownership even on failure. */
 int connection_register(server_context_t *ctx, connection_t *conn, uint32_t events);

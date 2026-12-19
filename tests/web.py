@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert request(asset, headers={}) == (Path(__file__).resolve().parents[1]/'web'/asset[1:]).read_bytes()
     with proxy(work, 'client', {}, control_socket=str(path), passwords=['test-password']) as (_, proc), \
             running(path, key, True) as (request, post):
-        for route in ('/api/stats', '/api/status', '/api/reload'):
+        for route in ('/api/stats', '/api/status', '/api/resources', '/api/performance', '/api/reload'):
             method = 'POST' if route.endswith('reload') else 'GET'
             request(route, 401, method, {})
             request(route, 401, method, {'Authorization':'Bearer ' + '0'*64})
@@ -94,6 +94,11 @@ with tempfile.TemporaryDirectory() as directory:
         request('/api/stats?arg=value', 400)
         request('/api/unknown', 404)
         assert request('/api/status')['data']['pid'] == proc.pid
+        for route in ('/api/resources', '/api/performance'):
+            request(route, 405, 'POST', post)
+            assert request(route)['data']['pid'] == proc.pid
+        assert request('/api/resources')['data']['threads'] >= 1
+        assert 'connect_samples' in request('/api/performance')['data']
         stats = request('/api/stats')['data']
         assert stats['reloads'] == stats['reload_failed'] == 0
         assert {'tfo_attempts', 'tls_ok', 'preconnect_ready', 'tcp_up', 'tls12', 'tls13',

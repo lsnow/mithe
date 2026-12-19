@@ -165,6 +165,10 @@ static enum MHD_Result handle(void *cls, struct MHD_Connection *conn, const char
         cmd = "status";
     } else if (!strcmp(url, "/api/stats")) {
         cmd = "stats";
+    } else if (!strcmp(url, "/api/resources")) {
+        cmd = "resources";
+    } else if (!strcmp(url, "/api/performance")) {
+        cmd = "performance";
     } else if (!strcmp(url, "/api/reload")) {
         cmd = "reload";
     } else {

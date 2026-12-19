@@ -38,9 +38,21 @@ b {font-size:clamp(18px,1.7vw,22px); overflow-wrap:anywhere}
 .traffic {display:flex; flex-direction:column; gap:6px}
 svg {display:block; width:100%; flex:1 0 76px; height:76px; background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 25%)}
 polyline {fill:none; stroke-width:2; vector-effect:non-scaling-stroke}
-#up {stroke:var(--mint)} #down {stroke:var(--sky)}
-#rates {display:flex; flex-wrap:wrap; gap:2px 14px}
-#rates span:first-child {color:var(--mint)} #rates span:last-child {color:var(--sky)}
+#up,#cpu {stroke:var(--mint)} #down,#rss {stroke:var(--sky)}
+#rates,#usage {display:flex; flex-wrap:wrap; gap:2px 14px}
+#rates span:first-child,#usage span:first-child {color:var(--mint)}
+#rates span:last-child,#usage span:last-child {color:var(--sky)}
+#monitor[hidden] {display:none}
+#monitor {grid-template-columns:1fr 1fr 1.25fr}
+#monitor dl {grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px 14px}
+#scale {font-size:12px}
+@media(max-width:1100px) {
+  #monitor {grid-template-columns:1fr 1fr}
+  #monitor .traffic {grid-column:1 / -1}
+}
+@media(max-width:740px) {
+  #monitor {grid-template-columns:1fr}
+}
 
 /* Each label and value stays together, even with long counters or suite names. */
 #groups {grid-template-columns:repeat(3,minmax(0,1fr))}

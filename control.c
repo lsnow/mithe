@@ -146,6 +146,9 @@ static void command(server_context_t *ctx, int fd, const char *cmd)
         reply(fd, out);
     } else if (!strcmp(cmd, "stats")) {
         reply(fd, format_stats(ctx, out, sizeof(out), true) < 0 ? ERROR("internal") : out);
+    } else if (!strcmp(cmd, "resources") || !strcmp(cmd, "performance")) {
+        int rc = monitor_report(ctx, !strcmp(cmd, "resources"), out, sizeof(out));
+        reply(fd, rc < 0 ? ERROR("internal") : out);
     } else if (!strcmp(cmd, "reload")) {
         if (ctx->control->reload_fd >= 0) {
             reply(fd, ERROR("busy"));

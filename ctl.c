@@ -28,10 +28,10 @@ static void stop_watch(int sig)
 
 static void usage(FILE *out)
 {
-    fprintf(out, "Usage: trojan-ctl [options] ping|status|stats|reload\n"
+    fprintf(out, "Usage: trojan-ctl [options] ping|status|stats|resources|performance|reload\n"
             "  -s, --socket PATH     absolute Unix socket path (default " DEFAULT_SOCKET ")\n"
             "  -j, --json            print the complete JSON reply\n"
-            "  -w, --watch           repeat stats until interrupted\n"
+            "  -w, --watch           repeat stats, resources or performance\n"
             "  -i, --interval SEC    watch interval (1-3600, default 1)\n"
             "  -t, --timeout SEC     socket operation timeout (1-60, default 5)\n"
             "  -v, --version         show tool version\n"
@@ -82,7 +82,17 @@ static bool format_fields(sjson_node *data, bool stats, const char *buf, char *o
         } else {
             return false;
         }
-        int n = snprintf(out, size, "%-22s %.*s\n", item->key, (int)len, value);
+        size_t keylen = strlen(item->key);
+        int n;
+        if (stats && keylen > 3 && !strcmp(item->key + keylen - 3, "_bp")) {
+            unsigned long long bp = strtoull(value, NULL, 10);
+            n = snprintf(out, size, "%-22.*s %llu.%02llu%%\n", (int)keylen - 3, item->key, bp / 100, bp % 100);
+        } else if (stats && !strcmp(item->key, "accepts_milli_s")) {
+            unsigned long long rate = strtoull(value, NULL, 10);
+            n = snprintf(out, size, "%-22s %llu.%03llu\n", "accepts_per_s", rate / 1000, rate % 1000);
+        } else {
+            n = snprintf(out, size, "%-22s %.*s\n", item->key, (int)len, value);
+        }
         if (n < 0 || (size_t)n >= size) {
             return false;
         }
@@ -145,7 +155,7 @@ static int render(const char *cmd, const char *buf, bool json, bool watch)
     bool reload = !strcmp(cmd, "reload");
     if (sjson_child_count(root) != (reload ? 2 : 3) ||
         (ping && (!data || data->tag != SJSON_STRING || strcmp(data->string_, "pong"))) ||
-        (!ping && !reload && !format_fields(data, !strcmp(cmd, "stats"), buf, fields, sizeof(fields)))) {
+        (!ping && !reload && !format_fields(data, strcmp(cmd, "status") != 0, buf, fields, sizeof(fields)))) {
         goto done;
     }
     if (json) {
@@ -154,7 +164,7 @@ static int render(const char *cmd, const char *buf, bool json, bool watch)
         puts(ping ? "pong" : "reload successful");
     } else {
         if (watch) {
-            printf("--- stats %ld ---\n", (long)time(NULL));
+            printf("--- %s %ld ---\n", cmd, (long)time(NULL));
         }
         fputs(fields, stdout);
     }
@@ -189,9 +199,10 @@ int main(int argc, char **argv)
     }
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     const char *cmd = argv[optind];
+    bool metrics = cmd && (!strcmp(cmd, "stats") || !strcmp(cmd, "resources") || !strcmp(cmd, "performance"));
     if (optind + 1 != argc || path[0] != '/' || strlen(path) >= sizeof(addr.sun_path) ||
-        timeout < 0 || interval < 0 || (interval && !watch) || (watch && strcmp(cmd, "stats")) ||
-        (strcmp(cmd, "ping") && strcmp(cmd, "status") && strcmp(cmd, "stats") && strcmp(cmd, "reload"))) {
+        timeout < 0 || interval < 0 || (interval && !watch) || (watch && !metrics) ||
+        (!metrics && strcmp(cmd, "ping") && strcmp(cmd, "status") && strcmp(cmd, "reload"))) {
         usage(stderr);
         return CTL_USAGE;
     }

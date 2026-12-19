@@ -59,7 +59,7 @@ void connection_start_timer(server_context_t *ctx, connection_t *conn)
 int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool json)
 {
 #define COUNTER(name) { #name, ctx->name }
-    const struct { const char *key; uint64_t value; } fields[] = {
+    const metric_t fields[] = {
         { "active", ctx->active_connections }, { "udp", ctx->udp_sessions },
         COUNTER(accepted), COUNTER(rejected), COUNTER(timeouts), COUNTER(sweeps),
         { "tcp_up", ctx->upstream_bytes }, { "tcp_down", ctx->downstream_bytes },
@@ -92,16 +92,24 @@ int format_stats(const server_context_t *ctx, char *out, size_t capacity, bool j
         { "preconnect_expired", ctx->preconnect.expired }, { "preconnect_failed", ctx->preconnect.failed }
     };
 #undef COUNTER
+    return format_metrics(fields, sizeof(fields) / sizeof(fields[0]), out, capacity, json);
+}
+
+int format_metrics(const metric_t *fields, size_t count, char *out, size_t capacity, bool json)
+{
     const char *prefix = json ? "{\"v\":1,\"ok\":true,\"data\":{" : "stats";
     size_t used = strlen(prefix);
     if (used >= capacity) {
         return -1;
     }
     memcpy(out, prefix, used);
-    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+    bool first = true;
+    for (size_t i = 0; i < count; i++) {
+        if (!fields[i].key) continue;
         int n = snprintf(out + used, capacity - used,
                          json ? "%s\"%s\":%" PRIu64 : "%s%s=%" PRIu64,
-                         json ? (i ? "," : "") : " ", fields[i].key, fields[i].value);
+                         json ? (first ? "" : ",") : " ", fields[i].key, fields[i].value);
+        first = false;
         if (n < 0 || (size_t)n >= capacity - used) {
             return -1;
         }
@@ -250,6 +258,7 @@ static void expire_connections(server_context_t *ctx, int64_t now)
                 next = next->next;
             }
             if (conn->state == CONN_STATE_CONNECTING) {
+                ctx->monitor.connect_timeouts++;
                 dial_retry(ctx, conn);
             } else {
                 connection_close(conn, ctx);
@@ -269,6 +278,7 @@ int epoll_loop_run(server_context_t *ctx)
 {
     struct epoll_event events[MAX_EVENTS];
     int64_t started = ctx->started_ms = monotonic_ms();
+    monitor_start(&ctx->monitor);
     int64_t sweep = started + SWEEP_MS;
     int64_t next_stats = started + (int64_t)ctx->config->stats_interval * 1000;
     int64_t deadline = 0;
@@ -355,7 +365,7 @@ int epoll_loop_run(server_context_t *ctx)
                 if (!(events[i].events & EPOLLOUT)) {
                     continue;
                 }
-                dial_cancel(ctx, conn);
+                dial_connected(ctx, conn);
             }
             if (conn == ctx->listener) {
                 if (ctx->running != 1 || ctx->accept_resume_ms) {

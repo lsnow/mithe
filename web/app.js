@@ -5,7 +5,7 @@ const groups = [
   ['预连接池', {preconnect_ready:'可用', preconnect_pending:'建立中', preconnect_hits:'命中', preconnect_misses:'未命中'}],
   ['TCP Fast Open', {tfo_listener:'监听已启用', tfo_attempts:'尝试', tfo_syn_data:'确认 SYN 数据', tfo_fallbacks:'显式回退'}]
 ];
-let token = '', generation = 0, timer, previous, samples = [], busy = false;
+let token = '', generation = 0, timer, previous, samples = [], historySamples = [], busy = false;
 
 function node(tag, text) {
   const item = document.createElement(tag);
@@ -85,7 +85,47 @@ function security(mode, s) {
   if (client) sections.push(['证书验证失败', {verify_expired:'已过期', verify_future:'尚未生效', verify_name:'名称或 IP 不匹配', verify_other:'其他'}]);
   cards('negotiated',sections,s);
 }
-function render(status, s, writable) {
+function monitoring(r, p, mode) {
+  el('monitor').hidden = !r || !p;
+  if (!r || !p) {
+    historySamples = [];
+    return;
+  }
+  const percent = n => n == null ? '—' : (n / 100).toFixed(2) + '%';
+  const memory = n => n == null ? '—' : bytes(n * 1024);
+  const latency = n => n == null ? '—' : n < 1000 ? n + ' μs' : (n / 1000).toFixed(2) + ' ms';
+  const last = historySamples.at(-1);
+  if (last && (last.pid !== r.pid || last.sample_ms > r.sample_ms)) historySamples = [];
+  if (historySamples.at(-1)?.sample_ms !== r.sample_ms) {
+    historySamples.push(r);
+    if (historySamples.length > 30) historySamples.shift();
+  }
+  const peaks = ['cpu_bp','rss_kib'].map((key,i) => {
+    const peak = Math.max(0, ...historySamples.map(item => item[key] ?? 0));
+    const pts = historySamples.map((item,j) => item[key] == null ? '' :
+      `${(30-historySamples.length+j)*800/29},${104-item[key]*100/Math.max(1,peak)}`);
+    el(i ? 'rss' : 'cpu').setAttribute('points',pts.join(' '));
+    return peak;
+  });
+  el('usage').replaceChildren(node('span','CPU ' + percent(r.cpu_bp)),node('span','RSS ' + memory(r.rss_kib)));
+  el('scale').textContent = `近 30 次 · 独立峰值 ${percent(peaks[0])} / ${memory(peaks[1] || null)}`;
+  el('usage').title = `单核为 100%，采样窗口 ${(r.window_ms/1000).toFixed(2)} 秒`;
+  metrics(el('resources'),Object.entries({peak:'峰值 RSS',vm:'虚拟内存',threads:'线程',fd:'文件描述符',
+    per:'RSS / 活跃连接',newRate:'新连接 / 秒',tcp:'TCP 转发',udp:'UDP 会话'}),{
+    peak:memory(r.peak_rss_kib),vm:memory(r.virtual_kib),threads:r.threads,fd:`${r.fds ?? '—'} / ${r.fd_limit ?? '—'}`,
+    per:r.rss_per_active_bytes ? bytes(r.rss_per_active_bytes) : '—',newRate:(p.accepts_milli_s/1000).toFixed(2),
+    tcp:p.tcp_active,udp:p.udp_active
+  });
+  const client = mode === 'client';
+  metrics(el('performance'),Object.entries({dns:'DNS 平均',connect:'建连平均',tls:'TLS 平均',resumed:client ? 'TLS 恢复命中率' : 'TLS 恢复占比',
+    fail:'建连失败率',timeout:'拨号超时率',tlsFail:'TLS 失败率',pool:'预连接命中率'}),{
+    dns:latency(p.dns_avg_us),connect:latency(p.connect_avg_us),tls:latency(p.tls_avg_us),
+    resumed:percent(client ? p.tls_offer_hit_bp : p.tls_resumed_bp),
+    fail:percent(p.connect_failure_bp),timeout:percent(p.connect_timeout_bp),tlsFail:percent(p.tls_failure_bp),pool:percent(p.preconnect_hit_bp)
+  });
+  el('performance').title = '耗时按成功操作累计，DNS 不含缓存；建连计入重试，超时按拨号尝试计算。无样本显示 —。';
+}
+function render(status, s, writable, resources, perf) {
   const seconds = Number(s.uptime_s);
   el('title').textContent = (status.mode === 'client' ? '客户端' : '服务端') + ' · ' + status.version;
   el('meta').textContent = `PID ${status.pid} · 运行 ${Math.floor(seconds/3600)} 小时 ${Math.floor(seconds/60)%60} 分钟 · ${writable ? '允许重载' : '只读'}`;
@@ -99,7 +139,12 @@ function render(status, s, writable) {
   }
   cards('groups',groups,s);
   security(status.mode,s);
-  metrics(el('raw'), Object.keys(s).map(key => [key,key]), s);
+  monitoring(resources,perf,status.mode);
+  const raw = {...s};
+  for (const [group,values] of [['resources',resources],['performance',perf]]) {
+    for (const [k,v] of Object.entries(values ?? {})) raw[group+'.'+k] = v;
+  }
+  metrics(el('raw'), Object.keys(raw).map(key => [key,key]), raw);
   plot(s,status.pid);
   el('login').hidden = true;
   el('dashboard').hidden = false;
@@ -123,13 +168,16 @@ function disconnect() {
   token = '';
   previous = null;
   samples = [];
+  historySamples = [];
+  el('monitor').hidden = true;
+  el('usage').removeAttribute('title');
   el('token').value = '';
   el('state').textContent = '未连接';
   el('result').textContent = el('error').textContent = '';
   el('dashboard').hidden = true;
-  for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates']) el(id).replaceChildren();
+  for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates','usage','resources','performance','scale']) el(id).replaceChildren();
   el('suites').querySelector('dl').replaceChildren();
-  for (const id of ['up','down']) el(id).removeAttribute('points');
+  for (const id of ['up','down','cpu','rss']) el(id).removeAttribute('points');
   el('login').hidden = false;
   setBusy(false);
 }
@@ -151,10 +199,14 @@ async function update(reload = false) {
       el('result').textContent = reply.ok ? '重载成功。' : '重载被拒绝或失败，原配置仍在使用。';
       reload = false;
     }
-    const [status,stats] = await Promise.all([api('status'),api('stats')]);
+    const [status,stats,resources,perf] = await Promise.all(['status','stats','resources','performance'].map(api));
     if (current !== generation) return;
     if (!status.ok || !stats.ok || !status.data || !stats.data) throw new Error('无法读取统计。');
-    render(status.data,stats.data,status.writable);
+    for (const reply of [resources,perf]) {
+      if (reply.error === 'unknown_command') continue; // older proxy core
+      if (!reply.ok || reply.data?.pid !== status.data.pid) throw new Error('监控数据暂不可用，正在重试。');
+    }
+    render(status.data,stats.data,status.writable,resources.data,perf.data);
   } catch (err) {
     if (current !== generation) return;
     if (reload) el('result').textContent = '重载结果未知，请检查日志。不会自动重试。';

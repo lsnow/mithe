@@ -72,4 +72,6 @@ Run the commands for your role. The `-t` option checks the configuration and loc
 ./trojan -t -c server.json && ./trojan -c server.json
 ```
 
+For CLI monitoring, set `control_socket` to an absolute path in a private directory. Use `trojan-ctl -s /path/to/control.sock resources --watch` or replace `resources` with `performance`. Add `--json` for raw values (`_bp` = 0.01%, `accepts_milli_s` = 0.001 connections/s). Rates cover the time since the previous sample, initially since startup. Latencies are cumulative for successful operations.
+
 If `trojan-web` is installed alongside `trojan`, add `--web` to the start command to open the local dashboard. It is read-only unless you also pass `--allow-reload`.

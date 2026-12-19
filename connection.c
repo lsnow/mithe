@@ -56,6 +56,9 @@ void connection_close(connection_t *conn, server_context_t *ctx)
     if (conn->preconnect_slot) {
         preconnect_closed(ctx, conn);
     }
+    if (conn->inbound && conn->state == CONN_STATE_PROXYING) {
+        ctx->monitor.tcp_active--;
+    }
     conn->state = CONN_STATE_CLOSING;
     if (conn->inbound) {
         ctx->active_connections--;
@@ -200,6 +203,7 @@ void connection_relay(connection_t *conn, server_context_t *ctx, uint32_t events
 {
     connection_t *peer = conn->peer;
     bool starting = !events;
+    if (starting) ctx->monitor.tcp_active++;
     bool readable = events & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLHUP);
     bool short_read_ok = (events & EPOLLIN) && !(events & (EPOLLPRI | EPOLLRDHUP | EPOLLHUP));
     /* TLS reads may need a write edge. Plain TCP reads do not. */
