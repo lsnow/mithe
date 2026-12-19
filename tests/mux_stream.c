@@ -166,30 +166,68 @@ static void check_fin(mux_direction_t first)
     mux_streams_free(set);
 }
 
-static void check_direct_tx(void)
+static void check_reuse(void)
+{
+    mux_config_t cfg = mux_config_defaults(true);
+    mux_streams_t *set = mux_streams_new(&cfg, true, 0, 0);
+    CHECK(set);
+    for (uint32_t id = 1; id <= 2; id++) {
+        OK(mux_stream_accept(set, id, 0));
+        OK(mux_stream_confirm(set, id, 0));
+    }
+    /* Five discarded blocks leave four spares. Force the fifth allocation
+     * to fail twice to verify both the cap and rollback of borrowed blocks. */
+    OK(mux_stream_append(set, 1, MUX_RX, bytes, sizeof(bytes), 1));
+    OK(mux_stream_append(set, 1, MUX_RX, bytes, 1, 1));
+    CLOSED(mux_stream_reset(set, 1));
+    static const uint8_t large[sizeof(bytes) + 1];
+    for (int i = 0; i < 2; i++) {
+        fail_at = 1;
+        CHECK(mux_stream_append(set, 2, MUX_RX, large, sizeof(large), 2) == MUX_STREAM_NOMEM);
+        CHECK(!fail_at && !mux_streams_buffered(set, MUX_RX));
+    }
+    fail_at = 1;
+    for (unsigned i = 0; i < 100; i++) {
+        size_t n = sizeof(bytes) - i;
+        OK(mux_stream_append(set, 2, MUX_RX, bytes + i, n, 3));
+        CHECK(mux_stream_direct_progress(set, 2, MUX_RX, 3) == MUX_STREAM_BLOCKED);
+        check_drain(set, 2, MUX_RX, bytes + i, n, 3);
+    }
+    CHECK(fail_at == 1);
+    fail_at = 0;
+    CLOSED(mux_stream_reset(set, 2));
+    OK(mux_stream_accept(set, 3, 4));
+    OK(mux_stream_confirm(set, 3, 4));
+    fail_at = 1;
+    CHECK(mux_stream_append(set, 3, MUX_RX, bytes, 1, 4) == MUX_STREAM_NOMEM);
+    CHECK(!fail_at); /* No cached blocks survived the idle transition. */
+    mux_streams_free(set);
+}
+
+static void check_direct(mux_direction_t dir)
 {
     mux_config_t cfg = mux_config_defaults(false);
     mux_streams_t *set = mux_streams_new(&cfg, false, 0, 10);
     uint32_t id;
     CHECK(set);
     OK(mux_stream_create(set, 0, &id));
-    INVALID(mux_stream_tx_progress(set, id, 1));
+    INVALID(mux_stream_direct_progress(set, id, dir, 1));
     OK(mux_stream_confirm(set, id, 2));
-    OK(mux_stream_append(set, id, MUX_TX, bytes, 1, 3));
-    INVALID(mux_stream_tx_progress(set, id, 4));
-    OK(mux_stream_consume(set, id, MUX_TX, 1, 5));
-    OK(mux_stream_fin(set, id, MUX_RX, 6));
+    OK(mux_stream_append(set, id, dir, bytes, 1, 3));
+    CHECK(mux_stream_direct_progress(set, id, dir, 4) == MUX_STREAM_BLOCKED);
+    OK(mux_stream_consume(set, id, dir, 1, 5));
+    OK(mux_stream_fin(set, id, dir == MUX_TX ? MUX_RX : MUX_TX, 6));
     fail_at = 1;
-    OK(mux_stream_tx_progress(set, id, 12));
+    OK(mux_stream_direct_progress(set, id, dir, 12));
     CHECK(!mux_stream_expire_one(set, 16));
-    OK(mux_stream_tx_progress(set, id, 20));
+    OK(mux_stream_direct_progress(set, id, dir, 20));
     CHECK(!mux_stream_expire_one(set, 22));
-    CHECK(fail_at == 1 && !mux_streams_buffered(set, MUX_TX));
+    CHECK(fail_at == 1 && !mux_streams_buffered(set, dir));
     fail_at = 0;
-    OK(mux_stream_fin(set, id, MUX_TX, 23));
-    INVALID(mux_stream_tx_progress(set, id, 24));
+    OK(mux_stream_fin(set, id, dir, 23));
+    INVALID(mux_stream_direct_progress(set, id, dir, 24));
     CHECK(mux_stream_expire_one(set, 33) == id);
-    CHECK(mux_stream_tx_progress(set, id, 34) == MUX_STREAM_UNKNOWN);
+    CHECK(mux_stream_direct_progress(set, id, dir, 34) == MUX_STREAM_UNKNOWN);
     mux_streams_free(set);
 }
 
@@ -286,10 +324,12 @@ int main(void)
     check_buffers();
     check_fin(MUX_TX);
     check_fin(MUX_RX);
-    check_direct_tx();
+    check_reuse();
+    check_direct(MUX_TX);
+    check_direct(MUX_RX);
     check_timeouts();
     check_frames();
     check_churn();
-    puts("Mux streams: lifecycle, buffering, expiry, allocation rollback and 102400-stream churn OK");
+    puts("Mux streams: lifecycle, direct I/O, block reuse, expiry, allocation rollback and 102400-stream churn OK");
     return 0;
 }

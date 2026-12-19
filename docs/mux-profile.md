@@ -298,3 +298,37 @@ In separate `--tool counts --amount 64` upload runs, the receiver sent
 the single sender still used one write per frame. For 4000 sequential echoes
 each side made 4014 TLS writes in both versions. No coalescing timer was used;
 the echo throughput median fell 2.7%, with overlapping samples.
+
+## Direct RX and block reuse (23.8.7)
+
+Fresh Make Release comparison with `04c949f`, default windows, two physical
+transports, four alternating rounds (AB, BA, BA, AB). Native rows report
+medians, with CPU summed across both event loops per MiB or complete echo.
+
+| Workload | Before | Direct RX + reuse | CPU µs/unit before → after |
+| --- | ---: | ---: | ---: |
+| 1 stream, 512 MiB upload | 416.95 MiB/s | 553.92 MiB/s | 3236 → 2645 |
+| 1 stream, 512 MiB download | 398.89 MiB/s | 547.39 MiB/s | 3298 → 2611 |
+| 1 stream, 5000 echoes | 13202/s | 13167/s | 51.69 → 53.10 |
+| 1000 streams, one uploading 128 MiB | 410.35 MiB/s | 579.34 MiB/s | 3219 → 2525 |
+
+Separate `--tool counts` runs after warm-up:
+
+| Workload | Project allocations, both peers | Local socket send calls, both peers |
+| --- | ---: | ---: |
+| 1 stream, 64 MiB upload | 17247 → 0 | 17247 → 5958 |
+| 1 stream, 64 MiB download | 17199 → 0 | 17199 → 6068 |
+| 1 stream, 4000 echoes | 8000 → 0 | 8000 → 8000 |
+| 1000 streams, one uploading 64 MiB | 17598 → 0 | 17598 → 6011 |
+
+These fast-reader runs bypassed the queue, not the kernel or TLS stack.
+For a separate backpressure check, keep two streams on one transport with
+16 KiB stream and 32 KiB aggregate credit. Send 8 MiB + 123 bytes four times,
+pausing reads for 150 ms each round, checking the sibling and then draining
+and comparing every byte. Sender SO_SNDBUF and reader SO_RCVBUF were set to
+65536. Server-side allocation deltas were 2196/2197/2199/2189 before and
+4/0/0/0 after. Greater backlogs can still allocate beyond four blocks; the
+cap applies to retained **free** blocks. `tests/mux_stream.c` independently
+checks reuse, the cap, allocation failure rollback and idle release. Reduced
+allocation traffic is not an equivalent RSS reduction: pre-transfer combined
+RSS for the 1000-stream upload was 22026 → 21978 KiB.

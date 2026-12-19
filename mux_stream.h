@@ -50,9 +50,10 @@ mux_stream_result_t mux_stream_confirm(mux_streams_t *set, uint32_t id, uint64_t
 mux_stream_result_t mux_stream_reject(mux_streams_t *set, uint32_t id);
 mux_stream_result_t mux_stream_reset(mux_streams_t *set, uint32_t id);
 
-/* Direct TX bypasses the block queue. Record a successful local read or
- * completed frame write, never a retry. The transport owns the wire image. */
-mux_stream_result_t mux_stream_tx_progress(mux_streams_t *set, uint32_t id, uint64_t now);
+/* Record a successful read or completed frame write, never a retry.
+ * BLOCKED means older queued bytes must be delivered before this payload. */
+mux_stream_result_t mux_stream_direct_progress(mux_streams_t *set, uint32_t id,
+                                              mux_direction_t dir, uint64_t now);
 
 /* Append is all-or-nothing. Peek borrows the first contiguous span until
  * consume or removal. It does not refresh the idle timer. */

@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.8.6 batches ready endpoint frames into bounded TLS writes in the isolated build.**
+**23.8.7 delivers RX data directly and reuses bounded queue storage in the isolated build.**
 See [23.8.1 profiling](mux-profile.md) for the local benchmark and hotspot measurements.
 
 `mux.enabled: true` still fails validation, startup and reload. The standard
@@ -280,6 +280,26 @@ and endpoint metadata have additional costs. `tests/mux_flow.py` covers exact
 credit boundaries, rotation, stalled readers in both directions, reset
 accounting and budget reuse.
 
+## Direct receive and block reuse (23.8.7)
+
+After charging both wire windows, a confirmed stream with an open RX direction,
+no pending SOCKS reply and no queued prefix can send directly from the frame
+payload to the local socket. This works for both borrowed TLS input and split
+frames assembled in decoder scratch. Never retain either pointer beyond the
+callback. On a short write continue until completion or EAGAIN. Copy only the
+unsent suffix into the RX queue. Further DATA joins the backlog in order;
+EPOLLOUT resumes draining. Only successful local writes restore credit and
+advance traffic counters. If queuing fails, reset the stream and restore only
+the outstanding aggregate credit, not the prefix already delivered.
+
+Each transport has a lazy free list capped at four 4096-byte payload blocks
+(16 KiB plus metadata), shared by its streams. Draining, removing a stream or
+rolling back a failed append can return blocks to this list. Reuse resets both
+offsets and copies new bytes before exposing them. Excess blocks are freed,
+and removing the last indexed stream releases all spares, even if TLS stays
+open. Cached capacity is not queued data or peer credit. This is not a global
+pool or a cap on actual resident memory.
+
 ## Batched TLS writes (23.8.6)
 
 The writer collects up to 16 already-ready endpoint frames in the existing
@@ -349,12 +369,13 @@ The endpoint reads directly into the transport output buffer after the eight
 header bytes. Previously it copied those bytes into a TX queue block and
 back to the same buffer. Now `mux_frame_encode` validates the frame and writes
 only the header when the payload is already in place. Pipelined SOCKS bytes
-still need one copy from the handshake buffer. RX still uses queued blocks.
+still need one copy from the handshake buffer. RX queues only data it cannot
+deliver immediately.
 
 The pump owns one pending batch and its TLS offset. A successful encode
 reserves both credits once; retries reuse the same bytes, even if an endpoint
 is retired. No next DATA or FIN can overtake that frame. Local reads and
-completed writes refresh the stream timer via `mux_stream_tx_progress`.
+completed writes refresh the stream timer via `mux_stream_direct_progress`.
 Only completion updates traffic totals for a live endpoint. The generic TX
 queue API remains available, but direct sends cannot bypass queued bytes.
 The fixed transport buffer is not included in per-stream queued byte counts.

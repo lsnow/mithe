@@ -6,10 +6,11 @@
 /* Fixed-size blocks bound metadata even for byte-at-a-time writes. Only the
  * first and last blocks of a nonempty queue can be partially occupied. */
 #define BLOCK_BYTES 4096u
+#define SPARE_BLOCKS 4u /* One maximum DATA payload per transport, not per ID. */
 
 typedef struct block {
     struct block *next;
-    size_t begin, end;
+    uint16_t begin, end;
     uint8_t data[BLOCK_BYTES];
 } block_t;
 
@@ -36,6 +37,8 @@ struct mux_streams {
     uint32_t last_id;
     size_t count, limit, stream_limit, transport_limit;
     size_t buffered[2];
+    block_t *spare;
+    unsigned spare_count;
     uint64_t open_timeout, idle_timeout;
     struct timer_queue opening, established;
     struct stream_bucket buckets[];
@@ -56,11 +59,33 @@ static mux_stream_t *lookup(const mux_streams_t *set, uint32_t id)
     return NULL;
 }
 
-static void free_blocks(block_t *block)
+static block_t *take_block(mux_streams_t *set)
+{
+    block_t *block = set->spare;
+    if (!block) return malloc(sizeof(*block));
+    set->spare = block->next;
+    set->spare_count--;
+    return block;
+}
+
+static void recycle_block(mux_streams_t *set, block_t *block)
+{
+    if (!set->count || set->spare_count == SPARE_BLOCKS) {
+        free(block);
+        return;
+    }
+    /* Cached blocks never expose old payload: append resets both offsets
+     * and initializes every byte before advancing the visible end. */
+    block->next = set->spare;
+    set->spare = block;
+    set->spare_count++;
+}
+
+static void release_blocks(mux_streams_t *set, block_t *block)
 {
     while (block) {
         block_t *next = block->next;
-        free(block);
+        recycle_block(set, block);
         block = next;
     }
 }
@@ -73,7 +98,12 @@ static mux_stream_result_t remove_stream(mux_streams_t *set, mux_stream_t *s)
     set->count--;
     for (unsigned i = 0; i < 2; i++) {
         set->buffered[i] -= s->queue[i].bytes;
-        free_blocks(s->queue[i].head);
+        release_blocks(set, s->queue[i].head);
+    }
+    if (!set->count) {
+        release_blocks(set, set->spare);
+        set->spare = NULL;
+        set->spare_count = 0;
     }
     free(s);
     return MUX_STREAM_CLOSED;
@@ -191,26 +221,27 @@ mux_stream_result_t mux_stream_reset(mux_streams_t *set, uint32_t id)
     return s ? remove_stream(set, s) : MUX_STREAM_UNKNOWN;
 }
 
-mux_stream_result_t mux_stream_tx_progress(mux_streams_t *set, uint32_t id, uint64_t now)
+mux_stream_result_t mux_stream_direct_progress(mux_streams_t *set, uint32_t id,
+                                              mux_direction_t dir, uint64_t now)
 {
     mux_stream_t *s = lookup(set, id);
     if (!s) return MUX_STREAM_UNKNOWN;
-    /* Direct DATA must never overtake queued bytes or a local FIN. */
-    if (s->opening || s->queue[MUX_TX].sealed || s->queue[MUX_TX].bytes) return MUX_STREAM_INVALID;
+    if (s->opening || !valid_direction(dir) || s->queue[dir].sealed) return MUX_STREAM_INVALID;
+    if (s->queue[dir].bytes) return MUX_STREAM_BLOCKED;
     touch(set, s, now);
     return MUX_STREAM_OK;
 }
 
 /* Allocate all missing blocks before touching the live queue. A failed
  * allocation leaves the current head span and both byte counters intact. */
-static bool append_blocks(stream_queue_t *q, const uint8_t *data, size_t length)
+static bool append_blocks(mux_streams_t *set, stream_queue_t *q, const uint8_t *data, size_t length)
 {
     size_t room = q->tail ? BLOCK_BYTES - q->tail->end : 0;
     block_t *extra = NULL;
     while (room < length) {
-        block_t *block = malloc(sizeof(*block));
+        block_t *block = take_block(set);
         if (!block) {
-            free_blocks(extra);
+            release_blocks(set, extra);
             return false;
         }
         block->begin = block->end = 0;
@@ -248,7 +279,7 @@ mux_stream_result_t mux_stream_append(mux_streams_t *set, uint32_t id, mux_direc
     if (length > set->stream_limit - q->bytes || length > set->transport_limit - set->buffered[dir]) {
         return MUX_STREAM_BLOCKED;
     }
-    if (!append_blocks(q, data, length)) return MUX_STREAM_NOMEM;
+    if (!append_blocks(set, q, data, length)) return MUX_STREAM_NOMEM;
     q->bytes += length;
     set->buffered[dir] += length;
     touch(set, s, now);
@@ -286,7 +317,7 @@ mux_stream_result_t mux_stream_consume(mux_streams_t *set, uint32_t id, mux_dire
         length -= n;
         q->head = head->next;
         if (!q->head) q->tail = NULL;
-        free(head);
+        recycle_block(set, head);
     }
     touch(set, s, now);
     return MUX_STREAM_OK;

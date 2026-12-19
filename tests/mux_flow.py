@@ -243,6 +243,27 @@ def check_consumption():
         quiet(peer)
 
 
+def check_direct_rx():
+    with session() as (port, local, peer), request(port) as other:
+        open_stream(peer, 2, other)
+        # A split frame borrows decoder scratch, the next frame borrows
+        # TLS input. Deliver both in order and return exactly one grant pair.
+        data = os.urandom(8192)
+        first = frame(DATA, 1, data[:5001])
+        peer.sendall(first[:123])
+        peer.sendall(first[123:] + frame(DATA, 1, data[5001:]) + frame(FIN, 1))
+        assert receive(local, len(data)) == data
+        eof(local)
+        assert {read(peer), read(peer)} == {(UPDATE, sid, struct.pack('!I', len(data))) for sid in (0, 1)}
+        # A direct write must not bypass the sealed direction. Restore only
+        # aggregate credit for the rejected bytes and keep the sibling alive.
+        peer.sendall(frame(DATA, 1, data) + frame(DATA, 2, b'live'))
+        assert {read(peer), read(peer)} == {(RESET, 1, b''), (UPDATE, 0, struct.pack('!I', len(data)))}
+        assert receive(other, 4) == b'live'
+        peer.sendall(frame(RESET, 2))
+        eof(other)
+
+
 def check_saturated():
     # Stop reading the SOCKS socket. PONG marks the end of each batch so
     # grants can be measured without assuming a particular TCP buffer size.
@@ -408,6 +429,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     check_parked()
     check_updates()
     check_consumption()
+    check_direct_rx()
     check_saturated()
     check_adaptive()
     check_slow()

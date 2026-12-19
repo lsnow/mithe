@@ -167,6 +167,21 @@ static void committed(server_context_t *ctx, endpoint_t *ep, mux_direction_t dir
     }
 }
 
+/* Direct and queued RX share the same delivery and credit accounting.
+ * Zero means wait for EPOLLOUT, not a delivered byte. */
+static ssize_t send_local(server_context_t *ctx, endpoint_t *ep, const uint8_t *data, size_t size)
+{
+    ssize_t n;
+    do n = send(ep->local->fd, data, size, MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (n <= 0) return -1;
+    ep->credit.returned += (size_t)n;
+    ep->pool->credit.returned += (size_t)n;
+    if (ep->pool->targets) ctx->upstream_bytes += (size_t)n;
+    else ctx->downstream_bytes += (size_t)n;
+    return n;
+}
+
 /* Flush SOCKS success first, then queued data, then the remote half-close. */
 static void flush(server_context_t *ctx, endpoint_t *ep, int64_t now)
 {
@@ -181,17 +196,12 @@ static void flush(server_context_t *ctx, endpoint_t *ep, int64_t now)
     const uint8_t *data;
     size_t size;
     while ((size = mux_stream_peek(set, ep->id, MUX_RX, &data))) {
-        ssize_t n = send(local->fd, data, size, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR) continue;
+        ssize_t n = send_local(ctx, ep, data, size);
+        if (n < 0) goto error;
         /* A partial drain or newly exhausted window can make a grant due
          * even when the socket blocks before the queue is empty. */
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        if (n <= 0) goto error;
+        if (!n) break;
         mux_stream_consume(set, ep->id, MUX_RX, (size_t)n, now);
-        ep->credit.returned += (size_t)n;
-        ep->pool->credit.returned += (size_t)n;
-        if (ep->pool->targets) ctx->upstream_bytes += (size_t)n;
-        else ctx->downstream_bytes += (size_t)n;
     }
     if (!ep->remote_fin && mux_credit_due(&ep->credit)) mux_endpoint_schedule(ep);
     if (mux_stream_fin_ready(set, ep->id, MUX_RX)) {
@@ -303,7 +313,25 @@ bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mu
         mux_endpoint_schedule(ep);
         return true;
     } else if (frame->type == MUX_DATA) {
-        if (mux_stream_append(set, id, MUX_RX, frame->payload, frame->length, now) != MUX_STREAM_OK) goto error;
+        /* The decoder lends its payload only until this callback returns.
+         * Never bypass a SOCKS reply, a queued prefix or a remote FIN. */
+        mux_stream_result_t rc = mux_stream_direct_progress(set, id, MUX_RX, now);
+        if (rc != MUX_STREAM_OK && rc != MUX_STREAM_BLOCKED) goto error;
+        size_t sent = 0;
+        if (rc == MUX_STREAM_OK && !buffer_avail_read(&ep->local->tx_buf)) {
+            while (sent < frame->length) {
+                ssize_t n = send_local(ctx, ep, frame->payload + sent, frame->length - sent);
+                if (n < 0) goto error;
+                if (!n) break;
+                sent += (size_t)n;
+            }
+        }
+        if (sent < frame->length && mux_stream_append(set, id, MUX_RX, frame->payload + sent,
+                                                      frame->length - sent, now) != MUX_STREAM_OK) goto error;
+        /* A queued prefix or SOCKS reply already awaits EPOLLOUT. Do not
+         * retry a blocked write on every subsequent incoming DATA frame. */
+        if (mux_credit_due(&ep->credit)) mux_endpoint_schedule(ep);
+        return true;
     } else if (frame->type == MUX_FIN) {
         if (mux_stream_fin(set, id, MUX_RX, now) != MUX_STREAM_OK) goto error;
         ep->remote_fin = true;
@@ -450,7 +478,7 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
             if (mux_stream_fin(set, ep->id, MUX_TX, now) != MUX_STREAM_OK) goto error;
             f.type = MUX_FIN;
         } else {
-            if (n < 0 || mux_stream_tx_progress(set, ep->id, now) != MUX_STREAM_OK) goto error;
+            if (n < 0 || mux_stream_direct_progress(set, ep->id, MUX_TX, now) != MUX_STREAM_OK) goto error;
             /* pull() already filled the transport's pinned payload. The pump
              * cannot reuse it or schedule FIN until this write completes. */
             f = (mux_frame_t){MUX_DATA, ep->id, buf, (size_t)n};
@@ -518,7 +546,7 @@ static void written(server_context_t *ctx, mux_endpoints_t *pool, const mux_writ
     } else if (frame->type == MUX_FIN) {
         committed(ctx, ep, MUX_TX, now);
     } else if (frame->type == MUX_DATA) {
-        mux_stream_tx_progress(streams(pool), ep->id, now);
+        mux_stream_direct_progress(streams(pool), ep->id, MUX_TX, now);
         mux_endpoint_schedule(ep);
         if (pool->targets) ctx->downstream_bytes += frame->length;
         else ctx->upstream_bytes += frame->length;
