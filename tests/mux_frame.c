@@ -21,6 +21,7 @@ static const mux_frame_t frames[] = {
     {MUX_OPEN_ERROR, 2, reason, 1}, {MUX_DATA, 0x89abcdefu, data, sizeof(data)},
     {MUX_FIN, UINT32_MAX, NULL, 0}, {MUX_RESET, 3, NULL, 0},
     {MUX_WINDOW_UPDATE, 1, delta, 4}, {MUX_WINDOW_UPDATE, 0, aggregate, 4},
+    {MUX_WINDOW_UPDATE, 1, aggregate, 4},
     {MUX_PING, 0, nonce, 8}, {MUX_PONG, 0, nonce, 8}, {MUX_GOAWAY, 0, delta, 4}
 };
 #define COUNT (sizeof(frames) / sizeof(frames[0]))
@@ -159,7 +160,7 @@ static void check_errors(void)
     invalid(MUX_OPEN_ERROR, 1, 1, (const uint8_t[]){9});
     invalid(MUX_WINDOW_UPDATE, 0, 4, (const uint8_t[]){0, 0, 0, 0});
     invalid(MUX_WINDOW_UPDATE, 0, 4, (const uint8_t[]){1, 0, 0, 1});
-    invalid(MUX_WINDOW_UPDATE, 1, 4, (const uint8_t[]){0, 16, 0, 1});
+    invalid(MUX_WINDOW_UPDATE, 1, 4, (const uint8_t[]){1, 0, 0, 1});
     uint8_t dst[32];
     CHECK(!mux_frame_encode(dst, sizeof(dst), &(mux_frame_t){MUX_DATA, 1, data, SIZE_MAX}));
     CHECK(!mux_frame_encode(dst, sizeof(dst), &(mux_frame_t){MUX_DATA, 1, NULL, 1}));

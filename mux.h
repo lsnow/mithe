@@ -6,8 +6,9 @@
 #define MUX_CONNECTIONS_MAX 16
 #define MUX_STREAMS_MAX 1024
 #define MUX_STREAM_WINDOW_MIN 16384
-#define MUX_STREAM_WINDOW_MAX (1024 * 1024)
+#define MUX_STREAM_WINDOW_INITIAL (1024 * 1024)
 #define MUX_CONNECTION_WINDOW_MAX (16 * 1024 * 1024)
+#define MUX_STREAM_WINDOW_MAX MUX_CONNECTION_WINDOW_MAX
 
 /* A transport owns the stream ID namespace. Neither type is a socket peer
  * or an entry in the single-use preconnection pool. See docs/mux.md. */

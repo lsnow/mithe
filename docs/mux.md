@@ -1,12 +1,12 @@
 # TCP multiplexing: design and boundaries
 
-**23.8 adds transport recovery and graceful draining in the isolated build.**
+**23.8.2 adds optional adaptive send windows in the isolated build.**
 See [23.8.1 profiling](mux-profile.md) for the local benchmark and hotspot measurements.
 
 `mux.enabled: true` still fails validation, startup and reload. The standard
 executable installs no transport driver and does not link the mux codec,
-stream index or TLS transport. Only `test-mux-transport` installs the driver,
-via its link-time fixture. Tests exercise both C peers as well as scripted
+stream index or TLS transport. Only `test-mux-transport` and the optional
+`test-mux-profile` install the driver via link-time fixtures. Tests exercise both C peers as well as scripted
 TLS peers. This is a private extension, not standard Trojan multiplexing.
 
 ## Existing paths
@@ -28,7 +28,7 @@ keys are errors. The two timer settings are independent of top-level timeouts.
 | `enabled` | false | Boolean; only false is supported in this build. |
 | `connections` | 2 | Client only, 1–16 physical transports. Omit on servers. |
 | `max_streams` | 128 | 1–1024 live streams per transport, including opening and half-closed streams. |
-| `stream_window` | 65536 | 16384–1048576 bytes of receive credit per stream. |
+| `stream_window` | 65536 | 16384–16777216 bytes per stream. Above 1 MiB enables adaptive sending. |
 | `connection_window` | 1048576 | At least `stream_window`, at most 16777216 bytes of aggregate receive credit per transport. |
 | `idle_timeout` | 60 | 0–86400 seconds with no streams; 0 disables idle retirement. |
 | `keepalive_interval` | 30 | 0–3600 seconds; 0 disables probes. Probes do not extend idle lifetime. |
@@ -59,7 +59,7 @@ for framing. `01 04 00 03 00 00 00 07 61 62 63` is DATA `abc` on stream 7.
 | 4 | DATA | nonzero | 1–16376 opaque bytes |
 | 5 | FIN | nonzero | Empty; directional EOF |
 | 6 | RESET | nonzero | Empty; abort both directions |
-| 7 | WINDOW_UPDATE | either | 4-byte credit increment, nonzero; at most 1 MiB per stream or 16 MiB for the transport |
+| 7 | WINDOW_UPDATE | either | 4-byte credit increment, nonzero; at most 16 MiB and subject to the outstanding balance |
 | 8 | PING | zero | 8 opaque bytes |
 | 9 | PONG | zero | 8 bytes echoing the PING token |
 | 10 | GOAWAY | zero | 4-byte last accepted stream ID, zero if none |
@@ -259,7 +259,8 @@ the sender above the negotiated limit. A stream violation resets its stream,
 while aggregate overrun terminates the transport. Receiving DATA consumes
 both windows before buffering. Only bytes accepted by the local socket count
 as delivered. Updates are batched at half a window or 32 KiB, whichever is
-smaller. When the window is exhausted, any progress triggers an update.
+smaller (128 KiB instead of 32 KiB for wide streams and their aggregate).
+When wire credit is exhausted, any progress triggers an update.
 Discarding unread bytes on reset restores aggregate capacity, not stream
 capacity. Late DATA crossing RESET is charged and discarded the same way.
 The sender never refunds in-flight DATA itself.
@@ -278,6 +279,31 @@ is a logical bound, not an allocation or an RSS limit. Socket buffers, OpenSSL
 and endpoint metadata have additional costs. `tests/mux_flow.py` covers exact
 credit boundaries, rotation, stalled readers in both directions, reset
 accounting and budget reuse.
+
+## Adaptive send windows (23.8.2)
+
+The default 64 KiB stream and 1 MiB aggregate are unchanged. For high-delay
+links the isolated client and server can both set `stream_window` to 8388608
+and `connection_window` to 16777216. Each setting is still negotiated by
+minimum; only a negotiated stream limit **above 1 MiB** activates growth.
+The wire layout has not changed. Older clients reject server offers above
+1 MiB before negotiating; upgrade both peers before raising the server limit.
+
+A wide stream starts with a local 1 MiB flight cap per sending direction.
+The remaining send credit is held back, not counted as outstanding. Each
+valid stream grant releases up to one extra held byte per byte returned.
+Thus sending and draining a full cap can double it, never exceeding the
+negotiated limit. The invariant is `send + held + outstanding = limit`.
+Check a grant against outstanding DATA **before** releasing held credit.
+The aggregate uses its full negotiated limit from the start. Its grants
+cannot grow individual streams. No extra credit is sent on the wire.
+
+Growth tracks cumulative delivery, not a measured RTT or congestion window.
+It does not shrink on idle; new streams start fresh. The receive limit and
+admission charge always cover the full negotiation, not the initial cap.
+For sizing, 1 Gbit/s × 30 ms is about 3.58 MiB of data in flight, before
+allowing for batching, scheduling and other streams. See the
+[delayed loopback measurements](mux-profile.md#delayed-loopback-2382).
 
 ## Recovery and graceful close (23.8)
 

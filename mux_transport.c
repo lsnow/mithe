@@ -168,7 +168,7 @@ static bool provision(server_context_t *ctx, mux_transport_t *t)
     m->reserved += charge;
     t->reservation = charge;
     t->pool.stream_window = (size_t)t->limits.stream_window;
-    t->pool.credit = mux_credit_new(window);
+    t->pool.credit = mux_credit_new(t->pool.stream_window, window);
     t->streams = mux_streams_new(&t->limits, cfg->run_type == RUN_SERVER,
                                  (uint64_t)cfg->dial_timeout * 1000, (uint64_t)cfg->idle_timeout * 1000);
     t->decoder = calloc(1, sizeof(*t->decoder));

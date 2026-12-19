@@ -191,8 +191,53 @@ def check_saturated():
                 assert receive(other, 2) == b'ok'
 
 
-def check_slow():
-    limits = dict(keepalive_interval=0, stream_window=WINDOW, connection_window=2 * WINDOW)
+def check_adaptive():
+    initial = 1 << 20
+    limit = initial + 12345  # Last growth step must clamp, even for an odd limit.
+    total = 4 * initial
+    windows = dict(stream_window=limit, connection_window=total)
+    with client(windows=windows) as (port, srv), request(port) as local, \
+            accept(srv, window=limit, total=total) as peer:
+        open_stream(peer, 1, local)
+        first = os.urandom(initial)
+        local.sendall(first + b'a' * 8193)
+        payload(peer, 1, first)
+        quiet(peer)
+        peer.sendall(update(1, 4096))
+        payload(peer, 1, b'a' * 8192)  # 4096 returned + 4096 of growth.
+        quiet(peer)
+        peer.sendall(update(1, initial + 4096))
+        local.sendall(b'b' * limit)
+        payload(peer, 1, b'a' + b'b' * (limit - 1))
+        quiet(peer)
+        peer.sendall(update(1, limit))
+        payload(peer, 1, b'b')
+        with request(port) as other:
+            open_stream(peer, 2, other)
+            # Held capacity is not outstanding DATA and cannot be refunded.
+            peer.sendall(update(2, 1))
+            assert read(peer) == (RESET, 2, b'')
+            eof(other)
+        chunk = b'x' * 8192
+        peer.sendall(frame(DATA, 1, chunk) * 15)
+        assert receive(local, 15 * len(chunk)) == chunk * 15
+        quiet(peer)
+        peer.sendall(frame(DATA, 1, chunk))
+        assert receive(local, len(chunk)) == chunk
+        assert {read(peer), read(peer)} == {(UPDATE, sid, struct.pack('!I', 131072)) for sid in (0, 1)}
+        peer.sendall(frame(RESET, 1))
+        eof(local)
+    # A smaller peer offer still wins, including the old batching rules.
+    with client(windows=windows) as (port, srv), request(port) as local, \
+            accept(srv, window=WINDOW, total=total) as peer:
+        open_stream(peer, 1, local)
+        peer.sendall(frame(DATA, 1, chunk))
+        assert receive(local, len(chunk)) == chunk
+        assert read(peer) == (UPDATE, 1, struct.pack('!I', len(chunk)))
+
+
+def check_slow(window=WINDOW):
+    limits = dict(keepalive_interval=0, stream_window=window, connection_window=2 * window)
     with tempfile.TemporaryFile() as sl, tempfile.TemporaryFile() as cl, listener() as target, \
             proxy(work, 'server', server_tls, stderr=sl, mux=limits) as (upstream, sp), \
             proxy(work, 'client', fixture.tls, upstream, stderr=cl, mux=dict(connections=1, **limits)) as (port, cp), \
@@ -223,8 +268,8 @@ def check_slow():
 
 
 def check_budget():
-    limits = dict(max_streams=1024, stream_window=1 << 20, connection_window=16 << 20, keepalive_interval=0)
-    policy = settings(streams=1024, window=1 << 20, total=16 << 20)
+    limits = dict(max_streams=1024, stream_window=16 << 20, connection_window=16 << 20, keepalive_interval=0)
+    policy = settings(streams=1024, window=16 << 20, total=16 << 20)
     tls = ssl.create_default_context(cafile=cert)
     tls.set_alpn_protocols([ALPN])
     with tempfile.TemporaryFile() as log, proxy(work, 'server', server_tls, stderr=log, mux=limits) as (port, proc), \
@@ -255,6 +300,8 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     check_updates()
     check_consumption()
     check_saturated()
+    check_adaptive()
     check_slow()
+    check_slow(2 << 20)
     check_budget()
     print('Mux flow: independent credits, rotation, reset accounting, slow consumers and budget OK')

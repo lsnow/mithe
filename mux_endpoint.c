@@ -237,7 +237,7 @@ bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mu
         in->write_pos = length;
         ep->request = length; /* Offset of the first unsent early byte. */
         ep->confirmed = true;
-        ep->credit = mux_credit_new(pool->stream_window);
+        ep->credit = mux_credit_new(pool->stream_window, 0);
         ctx->monitor.tcp_active++;
     } else if (frame->type == MUX_WINDOW_UPDATE) {
         if (!mux_credit_update(&ep->credit, delta)) goto error;
@@ -409,7 +409,7 @@ void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, int64_t 
             return;
         }
         ep->confirmed = true;
-        ep->credit = mux_credit_new(pool->stream_window);
+        ep->credit = mux_credit_new(pool->stream_window, 0);
         ctx->monitor.tcp_active++;
     } else if (pool->writing_type == MUX_FIN) {
         committed(ctx, ep, MUX_TX, now);

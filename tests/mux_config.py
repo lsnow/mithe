@@ -37,7 +37,7 @@ def check_config(work, cert, key):
         check(dict(base, pool_size=3, mux=dict(enabled=False)), True)
         check(dict(base, mux=dict(max_streams=1, stream_window=16384, connection_window=16384,
                                   idle_timeout=0, keepalive_interval=0)), True)
-        check(dict(base, mux=dict(max_streams=1024, stream_window=1048576, connection_window=16777216,
+        check(dict(base, mux=dict(max_streams=1024, stream_window=16777216, connection_window=16777216,
                                   idle_timeout=86400, keepalive_interval=3600)), True)
         for startup in (False, True):
             error = check(dict(base, mux=dict(enabled=True)), startup=startup)
@@ -49,7 +49,8 @@ def check_config(work, cert, key):
         for invalid in (None, True, [], 1, 'false', {'enabled': 0}, {'enabled': 'true'},
                         {'pool_size': 2}, {'unknown': False}, {'max_streams': 0}, {'max_streams': 1025},
                         {'max_streams': 1.5}, {'max_streams': 2147483648}, {'max_streams': True},
-                        {'stream_window': 16383}, {'stream_window': 1048577}, {'connection_window': 65535},
+                        {'stream_window': 16383}, {'stream_window': 16777217, 'connection_window': 16777216},
+                        {'stream_window': 1048577}, {'connection_window': 65535},
                         {'connection_window': 16777217}, {'connection_window': 65536, 'stream_window': 65537},
                         {'idle_timeout': -1}, {'idle_timeout': 86401}, {'keepalive_interval': 3601},
                         {'keepalive_interval': '30'}):

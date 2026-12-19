@@ -144,3 +144,40 @@ of the TX round trip through a block, larger quanta and TLS batching separately.
 Repeat the same native and diagnostic runs after each change. Preserve the
 credit, fairness, partial-write and shutdown tests. This experiment does not
 measure WAN delay, loss or TCP head-of-line blocking.
+
+## Delayed loopback (23.8.2)
+
+Use the `run` function above. `--delay-ms` inserts a bounded, pipelined
+user-space relay between client and server, adding the specified delay in
+**each** direction. It splits TCP into two local connections and cannot model
+real TCP congestion, loss, link capacity or kernel RTT. The relay thread is
+outside the measured processes. Keep the relay and profiler identical across
+versions and change only the binary directory `b` and window sizes.
+
+```sh
+for direction in upload download; do
+    for window in 1048576 8388608; do
+        run --connections 1 --amount 32 --workload "$direction" --delay-ms 15 \
+            --stream-window "$window" --connection-window 16777216
+    done
+    run --mode standard --amount 32 --workload "$direction" --delay-ms 15
+done
+```
+
+Three interleaved runs per row and direction, one active stream, 32 MiB per
+transfer, 15 ms each way, same host as above, Make Release `-O2`. Medians
+include the initial window ramp but exclude tunnel establishment.
+
+| Mode | Stream limit | Upload MiB/s | Download MiB/s |
+| --- | ---: | ---: | ---: |
+| Mux `aca89a1` | 1 MiB | 29.04 | 28.61 |
+| Mux 23.8.2 | 1 MiB | 29.19 | 28.94 |
+| Mux 23.8.2 adaptive | 8 MiB | 132.75 | 131.03 |
+| Standard | — | 452.74 | 464.58 |
+
+In separate 32 MiB upload counter runs the two mux settings produced 2024
+and 506 WINDOW_UPDATE frames respectively, with 8456 and 8458 DATA frames.
+This compares the **combined** effect of a higher ceiling, send ramp and
+larger batches, not the benefit of the ramp in isolation. The unchanged
+1 MiB configuration did not show a comparable gain. Standard mode was still
+faster in this test.

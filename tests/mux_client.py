@@ -48,10 +48,10 @@ def request(port, target=TARGET, early=b''):
 
 
 @contextmanager
-def client(connections=1, limit=4, **options):
+def client(connections=1, limit=4, windows=None, **options):
     with tempfile.TemporaryFile() as log, listener() as srv, \
             proxy(work, 'client', tls, srv.getsockname()[1], stderr=log,
-                  mux=dict(connections=connections, max_streams=limit, keepalive_interval=0),
+                  mux=dict(connections=connections, max_streams=limit, keepalive_interval=0, **(windows or {})),
                   **options) as (port, proc):
         wait_stats(proc, log, active=0, dial_started=0)
         baseline = fd_count(proc)

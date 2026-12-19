@@ -75,10 +75,14 @@ def measure(args, directory):
     name = 'test-mux-profile' if instrument else ('test-mux-transport' if mux else 'trojan')
     binary = args.build.resolve() / name
     cert, key = certificate(directory)
-    limits = dict(max_streams=1024, idle_timeout=0, keepalive_interval=0)
+    limits = dict(max_streams=1024, idle_timeout=0, keepalive_interval=0,
+                  stream_window=args.stream_window, connection_window=args.connection_window)
     procs, logs = {}, {}
     result = dict(mode=args.mode, workload=args.workload, streams=args.streams, tool=args.tool,
                   amount=args.amount, connections=args.connections if mux else None)
+    result['delay_ms'] = args.delay_ms
+    if mux:
+        result.update(stream_window=args.stream_window, connection_window=args.connection_window)
     with ExitStack() as stack:
         if mux:
             stack.enter_context(patch.dict(os.environ, TEST_MUX_CLIENT='1'))
@@ -88,6 +92,9 @@ def measure(args, directory):
         port = 443
         for role in ('server', 'client'):
             server = role == 'server'
+            if not server and args.delay_ms:
+                from mux_delay import delayed
+                port = stack.enter_context(delayed(port, args.delay_ms))
             tls = (dict(cert=cert, key=key, alpn=([ALPN] if mux else []) + ['http/1.1']) if server else
                    dict(cert=cert, sni='localhost', alpn=['http/1.1']))
             options = dict(max_connections=max(4096, args.streams + 16))
@@ -164,11 +171,18 @@ def main():
     parser.add_argument('--workload', choices=['upload', 'download', 'echo'], default='upload')
     parser.add_argument('--streams', type=int, default=1)
     parser.add_argument('--connections', type=int, default=2)
+    parser.add_argument('--stream-window', type=int, default=65536, help='mux stream credit in bytes')
+    parser.add_argument('--connection-window', type=int, default=1048576, help='mux aggregate credit in bytes')
+    parser.add_argument('--delay-ms', type=int, default=0, help='one-way loopback relay delay')
     parser.add_argument('--amount', type=int, default=128, help='MiB or 64-byte echo iterations')
     parser.add_argument('--out', type=Path, help='new directory for perf or strace files')
     args = parser.parse_args()
     if not 1 <= args.connections <= 16 or args.streams < 1 or args.amount < 0:
         parser.error('invalid connections, streams or amount')
+    if not 0 <= args.delay_ms <= 250:
+        parser.error('one-way delay must be between 0 and 250 ms')
+    if not 16384 <= args.stream_window <= args.connection_window <= 16 << 20:
+        parser.error('require 16 KiB <= stream window <= connection window <= 16 MiB')
     if args.amount == 0 and args.tool != 'strace':
         parser.error('zero amount is reserved for strace baseline runs')
     if args.mode == 'mux' and args.streams > 1024 * args.connections:
