@@ -314,6 +314,7 @@ int epoll_loop_run(server_context_t *ctx)
             ctx->reload_requested = 0;
             int result = config_reload(ctx);
             if (result == 0) {
+                if (ctx->driver) ctx->driver->retire(ctx);
                 preconnect_reset(ctx);
                 release_retired(ctx);
                 next_stats = monotonic_ms() + (int64_t)ctx->config->stats_interval * 1000;
@@ -338,11 +339,14 @@ int epoll_loop_run(server_context_t *ctx)
         if (!ctx->running && ctx->listener) {
             control_cleanup(ctx);
             deadline = monotonic_ms() + (int64_t)ctx->config->shutdown_timeout * 1000;
+            if (ctx->driver) ctx->driver->retire(ctx);
             preconnect_reset(ctx);
             connection_close(ctx->listener, ctx);
             release_retired(ctx);
         }
-        if (deadline && (!ctx->active_connections || before >= deadline)) {
+        /* An outbound transport may still be flushing GOAWAY or close_notify
+         * after the last inbound SOCKS socket has retired. */
+        if (deadline && (before >= deadline || (!ctx->active_connections && !(ctx->driver && ctx->connections)))) {
             break;
         }
         if (ctx->listener && ctx->accept_resume_ms && before >= ctx->accept_resume_ms) {

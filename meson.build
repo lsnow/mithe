@@ -93,6 +93,8 @@ if python.found() and find_program('openssl', required : false).found()
         args : ['-B', files('tests/mux_server.py')[0], mux_transport_test], timeout : 60)
     test('Mux credit, fair scheduling, backpressure and admission budget', python,
         args : ['-B', files('tests/mux_flow.py')[0], mux_transport_test], timeout : 60)
+    test('Mux GOAWAY, backoff, reload and graceful shutdown', python,
+        args : ['-B', files('tests/mux_recovery.py')[0], mux_transport_test], timeout : 60)
     test('TLS policy, certificate dates and negotiation', python,
         args : ['-B', files('tests/tls_policy.py')[0], trojan_exe] +
             (openssl_dep.version().version_compare('>=3.0') ? ['--require-groups'] : []))

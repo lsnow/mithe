@@ -5,7 +5,7 @@
 
 int __real_epoll_loop_run(server_context_t *ctx);
 static void (*real_tick)(server_context_t *, int64_t);
-static bool exercised;
+static bool exercised, send_limited;
 static size_t last_count = SIZE_MAX, last_ready = SIZE_MAX;
 
 static void check_admission(server_context_t *ctx, uint64_t now)
@@ -31,6 +31,14 @@ static void observe(server_context_t *ctx, int64_t now)
     real_tick(ctx, now);
     size_t count = mux_manager_count(ctx), ready = 0;
     for (connection_t *c = ctx->connections; c; c = c->next) {
+        /* Bound kernel buffering for the final-RX-queue shutdown test.
+         * The peer waits for this marker before sending application data. */
+        if (c->endpoint && c->inbound && !send_limited && getenv("TEST_MUX_SMALL_SOCKET")) {
+            int bytes = 8192;
+            if (setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes))) abort();
+            send_limited = true;
+            fprintf(stderr, "bounded SOCKS send buffer\n");
+        }
         if (!c->transport) continue;
         if (c->preconnect_slot || c->peer) abort();
         if (mux_transport_streams(c->transport)) ready++;

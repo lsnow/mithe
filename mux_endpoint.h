@@ -10,14 +10,14 @@
 typedef struct {
     TAILQ_HEAD(, mux_endpoint) endpoints;
     connection_t *owner;
-    size_t count, stream_window;
+    size_t count, remote_fins, stream_window;
     mux_credit_t credit;
     size_t *targets; /* Server only: event-loop-wide target reservation count. */
     uint32_t last_id, writing_id;
     mux_frame_type_t writing_type;
     size_t writing_length;
     uint8_t *output;
-    bool wake_writer;
+    bool wake_writer, draining;
 } mux_endpoints_t;
 
 typedef struct mux_endpoint {
@@ -29,7 +29,7 @@ typedef struct mux_endpoint {
     size_t request, early;
     mux_credit_t credit;
     uint8_t error;
-    bool opened, confirmed, readable, paused, prefer_data;
+    bool opened, confirmed, readable, paused, prefer_data, remote_fin;
 } endpoint_t;
 
 void mux_client_bind(server_context_t *ctx, mux_endpoints_t *pool, connection_t *local, size_t request);
@@ -38,6 +38,8 @@ void mux_client_bind(server_context_t *ctx, mux_endpoints_t *pool, connection_t 
 uint8_t mux_server_open(server_context_t *ctx, mux_endpoints_t *pool, const mux_frame_t *frame);
 void mux_server_failed(server_context_t *ctx, connection_t *target);
 void mux_endpoint_clear(server_context_t *ctx, mux_endpoints_t *pool);
+void mux_endpoint_cutoff(server_context_t *ctx, mux_endpoints_t *pool, uint32_t last);
+void mux_endpoint_eof(server_context_t *ctx, mux_endpoints_t *pool);
 connection_t *mux_endpoint_event(server_context_t *ctx, connection_t *local, uint32_t events);
 void mux_endpoint_expire(server_context_t *ctx, mux_endpoints_t *pool, int64_t now);
 bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mux_frame_t *frame, int64_t now);

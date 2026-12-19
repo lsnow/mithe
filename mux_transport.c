@@ -15,13 +15,25 @@
 #define MUX_BUDGET (512u * 1024 * 1024)
 
 typedef enum {
-    DIALING, SEND_OFFER, WAIT_OFFER, SEND_AUTH, WAIT_AUTH, SEND_ACK, WAIT_ACK, READY, DRAINING
+    DIALING, SEND_OFFER, WAIT_OFFER, SEND_AUTH, WAIT_AUTH, SEND_ACK, WAIT_ACK, READY, DRAINING, TLS_SHUTDOWN
 } phase_t;
+
+/* Slots belong to one client generation. A draining socket releases its
+ * slot immediately but remains in the manager's bounded lifetime list. */
+typedef struct {
+    mux_transport_t *active;
+    int64_t retry_at;
+    unsigned delay;
+    bool recover;
+} slot_t;
 
 struct mux_transport {
     LIST_ENTRY(mux_transport) link;
     connection_t *conn;
     phase_t phase;
+    slot_t *slot;
+    uint32_t last_accepted, cutoff;
+    bool goaway_pending, received_goaway, peer_eof, protocol_error;
     mux_config_t limits;
     mux_streams_t *streams;
     mux_decoder_t *decoder;
@@ -36,7 +48,10 @@ typedef struct {
     transport_driver_t driver; /* First: ctx->driver points to this member. */
     LIST_HEAD(, mux_transport) list;
     size_t count, targets, reserved;
+    slot_t slots[MUX_CONNECTIONS_MAX];
 } manager_t;
+
+static void fill(server_context_t *ctx, bool recovery);
 
 static manager_t *manager(const server_context_t *ctx)
 {
@@ -59,11 +74,35 @@ static mux_transport_t *attach(server_context_t *ctx, connection_t *conn)
     return t;
 }
 
+static void backoff(slot_t *slot)
+{
+    unsigned delay = slot->delay ? slot->delay * 2 : 1;
+    slot->delay = delay > 30 ? 30 : delay;
+    slot->retry_at = monotonic_ms() + slot->delay * 1000;
+}
+
+static void release_slot(mux_transport_t *t)
+{
+    if (!t->slot) return;
+    *t->slot = (slot_t){0};
+    t->slot = NULL;
+}
+
 /* Called once by connection_close, including failed DNS and TCP attempts.
  * Only connection_t is an epoll identity; its FD/SSL are retired by the loop. */
 static void detach(server_context_t *ctx, connection_t *conn)
 {
     mux_transport_t *t = conn->transport;
+    if (t->slot) {
+        slot_t *slot = t->slot;
+        slot->active = NULL;
+        /* Replace a lost in-use socket, not its requests. Only DNS/TCP
+         * failures of a replacement keep the automatic retry chain alive. */
+        slot->recover = ctx->running == 1 && conn->config == ctx->config && !t->protocol_error &&
+            ((t->phase == READY && t->pool.count) ||
+             (slot->recover && t->phase == DIALING && !conn->tls_started_us));
+        backoff(slot);
+    }
     mux_endpoint_clear(ctx, &t->pool);
     conn->transport = NULL;
     LIST_REMOVE(t, link);
@@ -138,7 +177,10 @@ static bool provision(server_context_t *ctx, mux_transport_t *t)
 
 static bool ready(server_context_t *ctx, mux_transport_t *t, int64_t now)
 {
-    if (t->conn->type == CONN_TYPE_CLIENT) dial_complete(ctx, t->conn);
+    if (t->slot) {
+        dial_complete(ctx, t->conn);
+        *t->slot = (slot_t){ .active = t };
+    }
     t->phase = READY;
     t->idle_since = t->pool.count ? 0 : now;
     t->probe_at = now + t->limits.keepalive_interval * 1000;
@@ -218,6 +260,7 @@ static bool accept_stream(server_context_t *ctx, mux_transport_t *t, const mux_f
         if (t->phase == READY && t->pool.count < (size_t)t->limits.max_streams) {
             code = mux_server_open(ctx, &t->pool, frame);
             if (!code) {
+                t->last_accepted = id;
                 t->idle_since = 0;
                 return true;
             }
@@ -228,6 +271,33 @@ static bool accept_stream(server_context_t *ctx, mux_transport_t *t, const mux_f
     t->pending = mux_frame_encode(t->record, sizeof(t->record), &reject);
     t->write_deadline = now + 10000;
     return t->pending != 0;
+}
+
+static void drain(server_context_t *ctx, mux_transport_t *t, bool notify)
+{
+    if (t->phase != READY) return;
+    release_slot(t);
+    t->phase = DRAINING;
+    t->pool.draining = true;
+    t->goaway_pending = notify;
+    if (notify && !t->write_deadline) t->write_deadline = monotonic_ms() + 10000;
+    mux_endpoint_cutoff(ctx, &t->pool, t->pool.last_id);
+}
+
+/* Send close_notify only after the last pinned frame. A successful first
+ * SSL_shutdown call (zero) is enough: no more peer data is required. */
+static bool shutdown_tls(mux_transport_t *t, int64_t now)
+{
+    if (t->phase != TLS_SHUTDOWN) {
+        t->phase = TLS_SHUTDOWN;
+        t->write_deadline = now + 10000;
+        t->conn->write_closed = true;
+    }
+    ERR_clear_error();
+    int rc = SSL_shutdown(t->conn->ssl);
+    if (rc >= 0) return false;
+    int err = SSL_get_error(t->conn->ssl, rc);
+    return err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE;
 }
 
 static bool control(server_context_t *ctx, mux_transport_t *t, const mux_frame_t *frame, int64_t now)
@@ -246,9 +316,18 @@ static bool control(server_context_t *ctx, mux_transport_t *t, const mux_frame_t
             t->pong_deadline = 0;
             t->probe_at = now + t->limits.keepalive_interval * 1000;
             return true;
-        case MUX_GOAWAY:
-            t->phase = DRAINING;
-            return mux_streams_count(t->streams) != 0;
+        case MUX_GOAWAY: {
+            /* Clients never accept server-initiated streams, so their
+             * boundary is zero. A repeated boundary may only decrease. */
+            uint32_t last = get32(frame->payload);
+            if (last > (t->pool.targets ? 0 : t->pool.last_id) ||
+                (t->received_goaway && last > t->cutoff)) return false;
+            t->received_goaway = true;
+            t->cutoff = last;
+            drain(ctx, t, false);
+            mux_endpoint_cutoff(ctx, &t->pool, last);
+            return true;
+        }
         case MUX_OPEN:
             return accept_stream(ctx, t, frame, now);
         default:
@@ -262,7 +341,12 @@ static bool control(server_context_t *ctx, mux_transport_t *t, const mux_frame_t
 static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
 {
     t->resume = false;
+    if (t->phase == TLS_SHUTDOWN) return shutdown_tls(t, now);
     mux_endpoint_expire(ctx, &t->pool, now);
+    if (t->peer_eof) {
+        mux_endpoint_eof(ctx, &t->pool);
+        return t->pool.count || shutdown_tls(t, now);
+    }
     while (t->phase < READY) {
         if (now >= t->auth_deadline) return false;
         bool write = t->phase == SEND_OFFER || t->phase == SEND_AUTH || t->phase == SEND_ACK;
@@ -288,6 +372,20 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
                 mux_endpoint_written(ctx, &t->pool, now);
                 t->stream_write = false;
             }
+        }
+        if (t->phase == READY && t->pool.last_id == UINT32_MAX) drain(ctx, t, true);
+        if (t->goaway_pending && !t->read_wants_write) {
+            uint8_t last[4];
+            put32(last, t->last_accepted);
+            mux_frame_t goaway = {MUX_GOAWAY, 0, last, sizeof(last)};
+            t->pending = mux_frame_encode(t->record, sizeof(t->record), &goaway);
+            if (!t->pending) return false;
+            t->goaway_pending = false;
+            t->write_deadline = now + 10000;
+            continue;
+        }
+        if (t->phase == DRAINING && !t->goaway_pending && !t->pool.count && !t->read_wants_write) {
+            return shutdown_tls(t, now);
         }
         if (!budget) {
             /* Rearm ET even when OpenSSL already holds all remaining input. */
@@ -316,7 +414,16 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
             int n = transfer(t, false, in->data, MAX_BUFFER_SIZE);
             if (n <= 0) {
                 if (!t->read_wants_write) buffer_recycle(ctx, in);
-                if (n < 0 || t->read_wants_write || (!t->pool.count && !mux_credit_due(&t->pool.credit))) return n == 0;
+                if (n < 0) {
+                    if (t->phase != DRAINING || !(SSL_get_shutdown(t->conn->ssl) & SSL_RECEIVED_SHUTDOWN) ||
+                        !mux_decoder_finish(t->decoder)) return false;
+                    t->peer_eof = true;
+                    mux_endpoint_eof(ctx, &t->pool);
+                    return t->pool.count || shutdown_tls(t, now);
+                }
+                if (t->read_wants_write) return true;
+                if (t->goaway_pending) continue;
+                if (!t->pool.count && !mux_credit_due(&t->pool.credit)) return true;
                 read_blocked = true;
                 continue;
             }
@@ -325,9 +432,11 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
         size_t used;
         mux_frame_t frame;
         int rc = mux_frame_next(t->decoder, buffer_read_ptr(in), buffer_avail_read(in), &used, &frame);
-        if (rc == MUX_FRAME_ERROR) return false;
+        if (rc == MUX_FRAME_ERROR || (rc == MUX_FRAME_READY && !control(ctx, t, &frame, now))) {
+            t->protocol_error = true;
+            return false;
+        }
         buffer_advance_read(in, used);
-        if (rc == MUX_FRAME_READY && !control(ctx, t, &frame, now)) return false;
         try_output = true;
         budget--;
     }
@@ -340,7 +449,8 @@ static void event(server_context_t *ctx, connection_t *conn, uint32_t events)
         if (!conn->transport->streams) return;
         events = 0;
     }
-    if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) || !pump(ctx, conn->transport, monotonic_ms())) {
+    /* RDHUP can accompany the final DATA, FIN and TLS close_notify. */
+    if ((events & EPOLLERR) || !pump(ctx, conn->transport, monotonic_ms())) {
         connection_close(conn, ctx);
     }
 }
@@ -385,22 +495,20 @@ static bool tls_ready(server_context_t *ctx, connection_t *conn)
 static bool maintain(server_context_t *ctx, mux_transport_t *t, int64_t now)
 {
     mux_endpoint_expire(ctx, &t->pool, now);
-    if (t->conn->config != ctx->config || !ctx->running) {
-        if (!t->streams || !mux_streams_count(t->streams)) return false;
-        t->phase = DRAINING;
-    }
+    if (t->phase == TLS_SHUTDOWN) return now < t->write_deadline && shutdown_tls(t, now);
+    if (t->peer_eof) return pump(ctx, t, now);
     if (t->phase == DIALING) return true; /* Existing DNS, TCP and TLS timers. */
     if (t->phase < READY) return now < t->auth_deadline;
     if (mux_streams_count(t->streams) || t->pool.count) t->idle_since = 0;
     else {
-        if (t->phase == DRAINING) return false;
         if (!t->idle_since) t->idle_since = now;
-        if (t->limits.idle_timeout && now - t->idle_since >= t->limits.idle_timeout * 1000) return false;
+        if (t->limits.idle_timeout && now - t->idle_since >= t->limits.idle_timeout * 1000) drain(ctx, t, true);
     }
     if ((t->pong_deadline && now >= t->pong_deadline) ||
         (t->write_deadline && now >= t->write_deadline)) return false;
-    if (t->resume) return pump(ctx, t, now);
-    int interval = t->limits.keepalive_interval;
+    if (t->resume || t->goaway_pending || (t->phase == DRAINING && !t->pool.count)) return pump(ctx, t, now);
+    bool final_rx = t->pool.draining && t->pool.remote_fins == t->pool.count;
+    int interval = final_rx ? 0 : t->limits.keepalive_interval;
     if (interval && now >= t->probe_at && !t->pong_deadline && !t->pending && !t->read_wants_write) {
         if (RAND_bytes(t->nonce, sizeof(t->nonce)) != 1) return false;
         mux_frame_t ping = {MUX_PING, 0, t->nonce, sizeof(t->nonce)};
@@ -419,6 +527,27 @@ static void tick(server_context_t *ctx, int64_t now)
         if (!maintain(ctx, t, now)) connection_close(t->conn, ctx);
         t = next;
     }
+    fill(ctx, true);
+}
+
+/* A successful generation change or SIGTERM retires every previously
+ * admitted transport. Do not wait for the next sweep to stop admission. */
+static void retire(server_context_t *ctx)
+{
+    manager_t *m = manager(ctx);
+    mux_transport_t *t = LIST_FIRST(&m->list);
+    while (t) {
+        mux_transport_t *next = LIST_NEXT(t, link);
+        if (t->phase < READY) {
+            release_slot(t);
+            connection_close(t->conn, ctx);
+        } else if (t->phase == READY) {
+            drain(ctx, t, true);
+            event(ctx, t->conn, 0);
+        }
+        t = next;
+    }
+    memset(m->slots, 0, sizeof(m->slots));
 }
 
 bool mux_manager_install(server_context_t *ctx)
@@ -428,7 +557,7 @@ bool mux_manager_install(server_context_t *ctx)
     if (!m) return false;
     m->driver = (transport_driver_t){
         .client_tls = client_tls, .tls_ready = tls_ready, .event = event, .tick = tick, .detach = detach,
-        .target_failed = mux_server_failed
+        .target_failed = mux_server_failed, .retire = retire
     };
     LIST_INIT(&m->list);
     ctx->driver = &m->driver;
@@ -449,21 +578,35 @@ size_t mux_manager_count(const server_context_t *ctx)
     return ctx->driver ? manager(ctx)->count : 0;
 }
 
-void mux_manager_fill(server_context_t *ctx)
+static void fill(server_context_t *ctx, bool recovery)
 {
     config_t *cfg = ctx->config;
     if (!ctx->driver || ctx->running != 1 || cfg->run_type != RUN_CLIENT ||
-        !cfg->ssl.verify || !cfg->ssl.verify_hostname) return;
-    while (manager(ctx)->count < (unsigned)cfg->mux.connections) {
+        !cfg->ssl.verify || !cfg->ssl.verify_hostname || ctx->accept_resume_ms) return;
+    manager_t *m = manager(ctx);
+    int64_t now = monotonic_ms();
+    for (int i = 0; i < cfg->mux.connections && ctx->running == 1; i++) {
+        /* Allow old streams to drain across reloads, but cap overlap even
+         * under repeated GOAWAY or rapid configuration changes. */
+        if (m->count >= MUX_CONNECTIONS_MAX + (unsigned)cfg->mux.connections) break;
+        slot_t *slot = &m->slots[i];
+        if (slot->active || (recovery && !slot->recover) || slot->retry_at > now) continue;
         connection_t *conn = connection_new(-1, CONN_TYPE_CLIENT);
-        if (!conn) break;
-        if (!attach(ctx, conn)) {
+        mux_transport_t *t = conn ? attach(ctx, conn) : NULL;
+        if (!t) {
             connection_free(conn);
+            backoff(slot);
             break;
         }
+        slot->active = t;
+        t->slot = slot;
         dial_start(ctx, conn, cfg->remote_addr, cfg->remote_port);
-        if (conn->state == CONN_STATE_CLOSING) break;
     }
+}
+
+void mux_manager_fill(server_context_t *ctx)
+{
+    fill(ctx, false);
 }
 
 mux_transport_t *mux_manager_pick(server_context_t *ctx)

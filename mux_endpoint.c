@@ -56,6 +56,7 @@ static void finish(server_context_t *ctx, endpoint_t *ep, uint8_t code, bool res
         }
     }
     TAILQ_REMOVE(&pool->endpoints, ep, link);
+    if (ep->remote_fin) pool->remote_fins--;
     pool->count--;
     free(ep);
 }
@@ -64,6 +65,31 @@ void mux_endpoint_clear(server_context_t *ctx, mux_endpoints_t *pool)
 {
     while (pool->count) finish(ctx, TAILQ_FIRST(&pool->endpoints), 1, false);
     free(pool->output);
+}
+
+/* Only clients originate OPEN. Cancel reservations and IDs the peer did
+ * not accept. No request or application byte is moved to another dial. */
+void mux_endpoint_cutoff(server_context_t *ctx, mux_endpoints_t *pool, uint32_t last)
+{
+    if (pool->targets) return;
+    endpoint_t *ep, *next;
+    for (ep = TAILQ_FIRST(&pool->endpoints); ep; ep = next) {
+        next = TAILQ_NEXT(ep, link);
+        if (!ep->id || ep->id > last) finish(ctx, ep, 1, false);
+    }
+}
+
+/* A clean TLS EOF after both FINs can precede the local socket becoming
+ * writable. Keep only those final RX queues; never wait for another frame. */
+void mux_endpoint_eof(server_context_t *ctx, mux_endpoints_t *pool)
+{
+    endpoint_t *ep, *next;
+    for (ep = TAILQ_FIRST(&pool->endpoints); ep; ep = next) {
+        next = TAILQ_NEXT(ep, link);
+        if (!ep->local || mux_stream_state(streams(pool), ep->id) != MUX_STREAM_DRAINING) {
+            finish(ctx, ep, 1, false);
+        }
+    }
 }
 
 void mux_client_bind(server_context_t *ctx, mux_endpoints_t *client, connection_t *local, size_t request)
@@ -220,6 +246,8 @@ bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mu
         if (mux_stream_append(set, id, MUX_RX, frame->payload, frame->length, now) != MUX_STREAM_OK) goto error;
     } else if (frame->type == MUX_FIN) {
         if (mux_stream_fin(set, id, MUX_RX, now) != MUX_STREAM_OK) goto error;
+        ep->remote_fin = true;
+        pool->remote_fins++;
     } else goto error;
     flush(ctx, ep, now);
     return true;
@@ -318,7 +346,7 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
     }
     if (ep->local) {
         if (!ep->confirmed) return 0;
-        bool due = mux_credit_due(&ep->credit);
+        bool due = !ep->remote_fin && mux_credit_due(&ep->credit);
         size_t room = ep->credit.send < pool->credit.send ? ep->credit.send : pool->credit.send;
         if (room > ENDPOINT_CHUNK) room = ENDPOINT_CHUNK;
         if (due && (!ep->prefer_data || !room || !ep->readable || ep->local->read_eof)) {
@@ -350,7 +378,11 @@ error:
 
 size_t mux_endpoint_output(server_context_t *ctx, mux_endpoints_t *pool, int64_t now)
 {
-    if (mux_credit_due(&pool->credit)) return grant(pool, &pool->credit, 0);
+    /* A draining peer that sent its last FIN can already be in TLS
+     * shutdown. Local RX progress must not emit useless grants after it. */
+    if ((!pool->draining || pool->remote_fins < pool->count) && mux_credit_due(&pool->credit)) {
+        return grant(pool, &pool->credit, 0);
+    }
     /* Rotate after every attempt, including blocked streams. A complete
      * pass without a frame restores the cursor rather than favoring ID 1. */
     size_t count = pool->count;

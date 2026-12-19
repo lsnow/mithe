@@ -167,6 +167,7 @@ def check_deadlines():
             wait_stats(proc, log, dial_active=0)
             proc.send_signal(signal.SIGHUP)
             wait_stats(proc, log, reloads=1)
+            assert receive(peer, 12) == frame(10, 0, (3).to_bytes(4, 'big'))
             peer.sendall(opening(4, target))
             assert read(peer) == (ERROR, 4, b'\x01')
             peer.sendall(frame(DATA, 2, b'old'))

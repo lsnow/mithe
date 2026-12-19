@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 
+#define MUX_CONNECTIONS_MAX 16
 #define MUX_STREAMS_MAX 1024
 #define MUX_STREAM_WINDOW_MIN 16384
 #define MUX_STREAM_WINDOW_MAX (1024 * 1024)

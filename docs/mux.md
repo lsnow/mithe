@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.7 adds two-level flow control and rotating stream scheduling.**
+**23.8 adds transport recovery and graceful draining in the isolated build.**
 `mux.enabled: true` still fails validation, startup and reload. The standard
 executable installs no transport driver and does not link the mux codec,
 stream index or TLS transport. Only `test-mux-transport` installs the driver,
@@ -159,9 +159,9 @@ validate the ranges and window relationship from the configuration table.
 3. Server compares against every configured digest with `CRYPTO_memcmp`,
    rejects increases over its offer, and acknowledges with exactly the 11
    accepted settings bytes. It does not echo the credential. Client requires
-   a byte-for-byte match. The stream index and decoder are allocated only
-   after this exchange. Failure closes the physical socket without retrying
-   in another protocol.
+   a byte-for-byte match. The server provisions the index and decoder before
+   acknowledging, the client after validating the reply. Failure closes the
+   physical socket without retrying in another protocol.
 
 The client's overall dial deadline includes this exchange. Both sides also
 bound the negotiation by `handshake_timeout` (10 seconds for this exchange
@@ -181,8 +181,8 @@ new work cannot select draining or obsolete generations. The close hook
 removes the registry entry, releases streams, decoder and negotiation storage,
 and leaves FD/SSL retirement to `connection_close` and the epoll batch.
 
-The fixture handles PING, PONG and GOAWAY. Idle retirement does not
-immediately redial. Failure backoff and graceful draining are later stages.
+Idle retirement sends GOAWAY and does not immediately redial. Recovery and
+shutdown rules are described in 23.8 below.
 
 ## Client endpoints (23.5)
 
@@ -276,6 +276,44 @@ is a logical bound, not an allocation or an RSS limit. Socket buffers, OpenSSL
 and endpoint metadata have additional costs. `tests/mux_flow.py` covers exact
 credit boundaries, rotation, stalled readers in both directions, reset
 accounting and budget reuse.
+
+## Recovery and graceful close (23.8)
+
+Each client slot has its own monotonic retry deadline. A failed attempt blocks
+new dials in that slot for 1, 2, 4, 8, 16, then at most 30 seconds per failure.
+Authentication and version confirmation reset the delay. When an in-use
+transport breaks, close only its endpoints and schedule a replacement on the
+next eligible sweep. The replacement starts empty: there is no stream migration,
+OPEN retry or application-data replay. DNS/TCP failures of the replacement
+continue the automatic backoff. TLS or negotiation failure stops automatic
+retry. Initial and idle dials are demand-driven. A request with no eligible
+ready or connecting slot receives SOCKS general failure instead of bypassing
+backoff. Other slots remain usable.
+
+GOAWAY stops admission immediately. Only clients open streams, so clients send
+zero and servers send the highest ID admitted for target dialing (including
+pending dials, excluding capacity refusals). On receipt the client fails
+unassigned requests and streams above the boundary. A repeated boundary may
+only stay the same or decrease; a future ID or a nonzero client boundary is a
+protocol error. Existing eligible streams still exchange DATA, credit, FIN
+and RESET. Exhausting the ID space starts a drain rather than wrapping.
+
+Successful reload cancels old incomplete handshakes, clears retry timers and
+drains ready transports under the original generation. Failed reload leaves
+both streams and timers intact. A draining client transport releases its slot
+but retains its admission charge. At most `connections + 16` physical client
+transports may coexist, including overlap during reload or GOAWAY. Existing
+stream idle deadlines still apply. Process shutdown additionally imposes the
+configured `shutdown_timeout`; a second termination signal forces exit.
+
+The writer finishes any pinned frame before sending GOAWAY and sends TLS
+close_notify after the final stream retires. Readable data can accompany
+RDHUP. A remote FIN stops stream grants. After GOAWAY and the final remote
+FIN, stop emitting aggregate grants and new probes: the peer may already be
+in TLS shutdown. After clean peer TLS EOF at a frame boundary, local RX queues
+with both FINs seen still drain before closing. Other incomplete streams abort.
+`tests/mux_recovery.py` exercises wire boundaries, delayed replacement, no
+replay, reload, ID exhaustion, slow final writes and process shutdown.
 
 ## Transport ownership and remaining integration contracts
 

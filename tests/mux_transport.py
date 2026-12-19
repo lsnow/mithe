@@ -168,6 +168,7 @@ def check_heartbeat():
             ping = receive(idle, 16)
             idle.sendall(frame(9, ping[8:]))
             eof(silent)
+            assert receive(idle, 12) == frame(10, bytes(4))
             eof(idle)  # Probes do not extend the no-stream lifetime.
             assert 2.8 < time.monotonic() - start < 4.5
         wait_stats(proc, log, active=0, fallbacks=0)

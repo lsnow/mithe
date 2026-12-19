@@ -16,7 +16,7 @@ mux_config_t mux_config_defaults(bool server)
 
 const char *mux_config_error(const mux_config_t *mux, bool server)
 {
-    if (server ? mux->connections != 0 : (mux->connections < 1 || mux->connections > 16)) {
+    if (server ? mux->connections != 0 : (mux->connections < 1 || mux->connections > MUX_CONNECTIONS_MAX)) {
         return "mux.connections";
     }
     if (mux->max_streams < 1 || mux->max_streams > MUX_STREAMS_MAX) return "mux.max_streams";
