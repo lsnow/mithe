@@ -1,11 +1,12 @@
 # TCP multiplexing: design and boundaries
 
-**23.4 adds a physical TLS transport to the isolated test build.**
+**23.5 connects the SOCKS5 client to the isolated mux TLS transport.**
 `mux.enabled: true` still fails validation, startup and reload. The standard
 executable installs no transport driver and does not link the mux codec,
 stream index or TLS transport. Only `test-mux-transport` installs the driver,
-via its link-time fixture. It exercises the real event loop and TLS endpoints
-but cannot relay application traffic over mux. This is a private extension.
+via its link-time fixture. The test client exchanges stream frames with a
+scripted TLS peer. A forwarding mux server is not yet available. This is a
+private extension.
 
 ## Existing paths
 
@@ -34,8 +35,8 @@ keys are errors. The two timer settings are independent of top-level timeouts.
 ## Frame format (v1)
 
 The frame layer is private to this extension. It is not a Trojan header,
-TLS negotiation mechanism or authentication method. A future transport must
-confirm the version and authenticate before passing bytes to this decoder.
+TLS negotiation mechanism or authentication method. The transport confirms
+the version and authenticates before passing bytes to this decoder.
 All integers are unsigned, in network byte order. No padding or terminator.
 
 | Offset | Bytes | Meaning |
@@ -181,9 +182,35 @@ new work cannot select draining or obsolete generations. The close hook
 removes the registry entry, releases streams, decoder and negotiation storage,
 and leaves FD/SSL retirement to `connection_close` and the epoll batch.
 
-The fixture handles PING, PONG and GOAWAY. Stream frames remain disabled until
-endpoint integration. Idle retirement does not automatically redial. Failure
-backoff, stream notifications and graceful draining are later stages.
+The fixture handles PING, PONG and GOAWAY. Idle retirement does not
+immediately redial. Failure backoff and graceful draining are later stages.
+
+## Client endpoints (23.5)
+
+Only the test harness can install the client CONNECT callback. UDP ASSOCIATE
+continues through the standard single-use TLS path. A TCP request triggers
+on-demand dialing and selects the least occupied ready transport. If none is
+available, a request can reserve a slot on a pending dial. Both reservations
+and active endpoints count toward admission. A full pool returns SOCKS general
+failure. Pending requests exceeding the negotiated capacity are rejected.
+
+The endpoint retains the parsed SOCKS request until it can encode OPEN. The
+wire target is copied from the original ATYP, address and port bytes. Neither
+pipelined data nor SOCKS success is sent before OPEN_OK. OPEN_ERROR returns
+the peer's SOCKS failure code. The opening deadline starts at local admission
+and includes waiting for TLS. Timeout returns code 6 if still opening.
+
+One physical writer alternates frame input and output. It rotates through
+endpoints and pulls at most 4096 bytes per turn, retaining the encoded frame
+across TLS retries. Local EPOLLET reads resume until EAGAIN. The receive queue
+is bounded; until remote credit is implemented, overflow resets the affected
+stream instead of blocking or silently dropping bytes. FIN follows queued
+data, and the reverse direction remains usable. RESET releases only its own
+endpoint. A physical failure closes all attached sockets without replay.
+
+`tests/mux_client.py` uses a scripted peer to check wire bytes, delayed and
+out-of-order acknowledgments, failure isolation, concurrent streams, bulk
+transfer and both shutdown orders. It is not an end-to-end mux server test.
 
 ## Transport ownership and remaining integration contracts
 

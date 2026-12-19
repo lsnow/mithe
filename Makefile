@@ -59,10 +59,10 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 
 -include $(OBJDIR)/mux_frame.d $(OBJDIR)/tests/mux_frame.d
 -include $(OBJDIR)/mux_stream.d $(OBJDIR)/tests/mux_stream.d
--include $(OBJDIR)/mux_transport.d $(OBJDIR)/tests/mux_transport.d
+-include $(OBJDIR)/mux_client.d $(OBJDIR)/mux_transport.d $(OBJDIR)/tests/mux_transport.d
 
 $(OBJDIR)/tests/mux_transport.o: private CPPFLAGS += -I.
-$(OBJDIR)/test-mux-transport: $(OBJS) $(OBJDIR)/mux_frame.o $(OBJDIR)/mux_stream.o $(OBJDIR)/mux_transport.o $(OBJDIR)/tests/mux_transport.o $(OBJDIR)/tests/mock_dns.o sources.txt
+$(OBJDIR)/test-mux-transport: $(OBJS) $(OBJDIR)/mux_frame.o $(OBJDIR)/mux_stream.o $(OBJDIR)/mux_transport.o $(OBJDIR)/mux_client.o $(OBJDIR)/tests/mux_transport.o $(OBJDIR)/tests/mock_dns.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=epoll_loop_run,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join $(filter %.o,$^) -o $@ $(LDLIBS)
 
 $(OBJDIR)/tests/mux_frame.o $(OBJDIR)/tests/mux_stream.o: private CPPFLAGS += -I.
@@ -85,6 +85,7 @@ test: all $(OBJDIR)/test-mux-frame $(OBJDIR)/test-mux-stream $(OBJDIR)/test-mux-
 	python3 -B tests/security.py ./$(TARGET)
 	python3 -B tests/mux_config.py ./$(TARGET)
 	python3 -B tests/mux_transport.py $(OBJDIR)/test-mux-transport
+	python3 -B tests/mux_client.py $(OBJDIR)/test-mux-transport
 	python3 -B tests/tls_policy.py ./$(TARGET)
 	python3 -B tests/chain.py ./$(TARGET)
 	python3 -B tests/reload.py ./$(TARGET)

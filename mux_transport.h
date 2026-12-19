@@ -10,6 +10,7 @@
  * epoll_loop_cleanup. No entry point in the standard executable installs it. */
 bool mux_manager_install(server_context_t *ctx);
 void mux_manager_uninstall(server_context_t *ctx);
+void mux_client_enable(server_context_t *ctx);
 
 /* Demand-driven: reserve up to mux.connections including pending dials.
  * Idle retirement does not immediately create replacement sockets. */

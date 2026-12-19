@@ -250,6 +250,12 @@ static void expire_connections(server_context_t *ctx, int64_t now)
     ctx->next_expiry_ms = 0;
     connection_t *next;
     for (connection_t *conn = ctx->connections; conn; conn = next) {
+        /* An expired transport can retire multiple pending SOCKS endpoints.
+         * A retired node's next now belongs to the deferred-free list. */
+        if (conn->state == CONN_STATE_CLOSING) {
+            next = ctx->connections;
+            continue;
+        }
         next = conn->next;
         if (conn == ctx->listener) {
             continue;

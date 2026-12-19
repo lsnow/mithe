@@ -1,5 +1,6 @@
 #include "mux_transport.h"
 #include "mux_frame.h"
+#include "mux_client.h"
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <stdlib.h>
@@ -26,7 +27,8 @@ struct mux_transport {
     uint8_t record[AUTH_SIZE], nonce[8];
     size_t offset, pending;
     int64_t auth_deadline, idle_since, probe_at, pong_deadline, write_deadline;
-    bool resume, read_wants_write;
+    bool resume, read_wants_write, stream_write;
+    mux_client_t client;
 };
 
 typedef struct {
@@ -46,6 +48,8 @@ static mux_transport_t *attach(server_context_t *ctx, connection_t *conn)
     mux_transport_t *t = calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->conn = conn;
+    t->client.owner = conn;
+    TAILQ_INIT(&t->client.endpoints);
     t->phase = DIALING;
     conn->transport = t;
     LIST_INSERT_HEAD(&m->list, t, link);
@@ -58,6 +62,7 @@ static mux_transport_t *attach(server_context_t *ctx, connection_t *conn)
 static void detach(server_context_t *ctx, connection_t *conn)
 {
     mux_transport_t *t = conn->transport;
+    mux_client_clear(ctx, &t->client);
     conn->transport = NULL;
     LIST_REMOVE(t, link);
     manager(ctx)->count--;
@@ -117,7 +122,7 @@ static bool ready(server_context_t *ctx, mux_transport_t *t, int64_t now)
     if (!t->streams || !t->decoder) return false;
     if (cfg->run_type == RUN_CLIENT) dial_complete(ctx, t->conn);
     t->phase = READY;
-    t->idle_since = now;
+    t->idle_since = t->client.count ? 0 : now;
     t->probe_at = now + t->limits.keepalive_interval * 1000;
     LOG_INFO("Mux transport ready (streams=%d)", t->limits.max_streams);
     return true;
@@ -181,7 +186,7 @@ static int transfer(mux_transport_t *t, bool write, uint8_t *buf, size_t size)
     return err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ? 0 : -1;
 }
 
-static bool control(mux_transport_t *t, const mux_frame_t *frame, int64_t now)
+static bool control(server_context_t *ctx, mux_transport_t *t, const mux_frame_t *frame, int64_t now)
 {
     switch (frame->type) {
         case MUX_PING: {
@@ -201,8 +206,7 @@ static bool control(mux_transport_t *t, const mux_frame_t *frame, int64_t now)
             t->phase = DRAINING;
             return mux_streams_count(t->streams) != 0;
         default:
-            /* Stream frame dispatch is deliberately not enabled in 23.4. */
-            return false;
+            return ctx->driver->connect_stream && mux_client_receive(ctx, &t->client, frame, now);
     }
 }
 
@@ -211,6 +215,7 @@ static bool control(mux_transport_t *t, const mux_frame_t *frame, int64_t now)
 static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
 {
     t->resume = false;
+    mux_client_expire(ctx, &t->client, now);
     while (t->phase < READY) {
         if (now >= t->auth_deadline) return false;
         bool write = t->phase == SEND_OFFER || t->phase == SEND_AUTH || t->phase == SEND_ACK;
@@ -222,26 +227,50 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
     }
     buffer_t *in = &t->conn->tx_buf;
     unsigned budget = CONTROL_BATCH;
+    bool read_blocked = false, try_output = true;
     for (;;) {
         if (t->pending) {
-            int n = transfer(t, true, t->record + t->offset, t->pending - t->offset);
+            uint8_t *out = t->stream_write ? t->client.output : t->record;
+            int n = transfer(t, true, out + t->offset, t->pending - t->offset);
             if (n <= 0) return n == 0;
             t->offset += (size_t)n;
             if (t->offset < t->pending) continue;
             t->offset = t->pending = 0;
             t->write_deadline = 0;
+            if (t->stream_write) {
+                mux_client_written(ctx, &t->client, now);
+                t->stream_write = false;
+            }
         }
         if (!budget) {
-            t->resume = true; /* Bound work per dispatch, including buffered TLS records. */
+            /* Rearm ET even when OpenSSL already holds all remaining input. */
+            struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP, .data.ptr = t->conn };
+            if (epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, t->conn->fd, &ev) < 0) return false;
+            t->resume = true;
             return true;
         }
+        if (t->client.count && (try_output || read_blocked) && !t->read_wants_write) {
+            if (!t->client.output) t->client.output = malloc(MUX_FRAME_MAX);
+            if (!t->client.output) return false;
+            t->pending = mux_client_output(ctx, &t->client, now);
+            try_output = false;
+            if (t->pending) {
+                t->stream_write = true;
+                t->write_deadline = now + 10000;
+                budget--;
+                continue;
+            }
+        }
+        if (read_blocked) return true;
         if (!buffer_avail_read(in)) {
             if (!buffer_acquire(ctx, in)) return false;
             in->read_pos = in->write_pos = 0;
             int n = transfer(t, false, in->data, MAX_BUFFER_SIZE);
             if (n <= 0) {
                 if (!t->read_wants_write) buffer_recycle(ctx, in);
-                return n == 0;
+                if (n < 0 || t->read_wants_write || !t->client.count) return n == 0;
+                read_blocked = true;
+                continue;
             }
             in->write_pos = (size_t)n;
         }
@@ -250,13 +279,19 @@ static bool pump(server_context_t *ctx, mux_transport_t *t, int64_t now)
         int rc = mux_frame_next(t->decoder, buffer_read_ptr(in), buffer_avail_read(in), &used, &frame);
         if (rc == MUX_FRAME_ERROR) return false;
         buffer_advance_read(in, used);
-        if (rc == MUX_FRAME_READY && !control(t, &frame, now)) return false;
+        if (rc == MUX_FRAME_READY && !control(ctx, t, &frame, now)) return false;
+        try_output = true;
         budget--;
     }
 }
 
 static void event(server_context_t *ctx, connection_t *conn, uint32_t events)
 {
+    if (conn->endpoint) {
+        conn = mux_client_event(ctx, conn, events);
+        if (!conn->transport->streams) return;
+        events = 0;
+    }
     if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) || !pump(ctx, conn->transport, monotonic_ms())) {
         connection_close(conn, ctx);
     }
@@ -301,13 +336,14 @@ static bool tls_ready(server_context_t *ctx, connection_t *conn)
 
 static bool maintain(server_context_t *ctx, mux_transport_t *t, int64_t now)
 {
+    mux_client_expire(ctx, &t->client, now);
     if (t->conn->config != ctx->config || !ctx->running) {
         if (!t->streams || !mux_streams_count(t->streams)) return false;
         t->phase = DRAINING;
     }
     if (t->phase == DIALING) return true; /* Existing DNS, TCP and TLS timers. */
     if (t->phase < READY) return now < t->auth_deadline;
-    if (mux_streams_count(t->streams)) t->idle_since = 0;
+    if (mux_streams_count(t->streams) || t->client.count) t->idle_since = 0;
     else {
         if (t->phase == DRAINING) return false;
         if (!t->idle_since) t->idle_since = now;
@@ -324,7 +360,7 @@ static bool maintain(server_context_t *ctx, mux_transport_t *t, int64_t now)
         t->pong_deadline = now + interval * 1000;
         return t->pending && pump(ctx, t, now);
     }
-    return true;
+    return !t->client.reset_pending || pump(ctx, t, now);
 }
 
 static void tick(server_context_t *ctx, int64_t now)
@@ -388,13 +424,42 @@ mux_transport_t *mux_manager_pick(server_context_t *ctx)
     size_t least = SIZE_MAX;
     LIST_FOREACH(t, &manager(ctx)->list, link) {
         if (t->phase != READY || t->conn->config != ctx->config) continue;
-        size_t count = mux_streams_count(t->streams);
+        size_t count = ctx->driver->connect_stream ? t->client.count : mux_streams_count(t->streams);
         if (count < (unsigned)t->limits.max_streams && count < least) {
             best = t;
             least = count;
         }
     }
     return best;
+}
+
+static void connect_stream(server_context_t *ctx, connection_t *local, size_t request)
+{
+    mux_transport_t *best = NULL;
+    if (ctx->running == 1 && ctx->config == local->config) {
+        mux_manager_fill(ctx);
+        best = mux_manager_pick(ctx);
+        if (!best) {
+            /* Reserve bounded slots on handshaking transports, without
+             * assigning IDs or emitting OPEN before authentication. */
+            mux_transport_t *t;
+            LIST_FOREACH(t, &manager(ctx)->list, link) {
+                if (t->phase >= READY || t->conn->config != local->config ||
+                    t->client.count >= (unsigned)local->config->mux.max_streams) continue;
+                if (!best || t->client.count < best->client.count) best = t;
+            }
+        }
+    }
+    mux_client_bind(ctx, best ? &best->client : NULL, local, request);
+    if (best && best->phase == READY) {
+        best->idle_since = 0;
+        event(ctx, best->conn, 0);
+    }
+}
+
+void mux_client_enable(server_context_t *ctx)
+{
+    if (ctx->driver && ctx->config->run_type == RUN_CLIENT) ctx->driver->connect_stream = connect_stream;
 }
 
 mux_streams_t *mux_transport_streams(mux_transport_t *t)

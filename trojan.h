@@ -224,6 +224,7 @@ typedef struct connection {
     
     struct udp_session *udp;
     mux_transport_t *transport; /* Owned by the optional transport driver. */
+    struct mux_endpoint *endpoint; /* Logical socket, never a physical peer. */
     struct connection *peer;
     
     char dest_addr[256];
@@ -308,6 +309,7 @@ typedef struct {
 /* Optional TLS application protocol. The standard executable installs none.
  * tls_ready returns true if the driver took ownership or rejected the peer. */
 typedef struct transport_driver {
+    void (*connect_stream)(server_context_t *, connection_t *, size_t);
     bool (*client_tls)(SSL *);
     bool (*tls_ready)(server_context_t *, connection_t *);
     void (*event)(server_context_t *, connection_t *, uint32_t);

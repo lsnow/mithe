@@ -215,13 +215,14 @@ def check_client():
             assert b'ready=1' not in os.pread(log.fileno(), 32768, 0)
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    work = Path(tmp)
-    cert, key = certificate(work)
-    server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
-    client_tls = dict(cert=cert, sni='localhost', alpn=['http/1.1'])
-    check_pair()
-    check_isolation()
-    check_server()
-    check_heartbeat()
-    check_client()
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        cert, key = certificate(work)
+        server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
+        client_tls = dict(cert=cert, sni='localhost', alpn=['http/1.1'])
+        check_pair()
+        check_isolation()
+        check_server()
+        check_heartbeat()
+        check_client()

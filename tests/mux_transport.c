@@ -50,8 +50,12 @@ int __wrap_epoll_loop_run(server_context_t *ctx)
     if (!mux_manager_install(ctx) || mux_manager_install(ctx)) abort();
     real_tick = ctx->driver->tick;
     ctx->driver->tick = observe;
-    mux_manager_fill(ctx);
-    mux_manager_fill(ctx); /* Pending dials must already occupy capacity. */
+    if (getenv("TEST_MUX_CLIENT")) {
+        mux_client_enable(ctx);
+    } else {
+        mux_manager_fill(ctx);
+        mux_manager_fill(ctx); /* Pending dials must already occupy capacity. */
+    }
     if (mux_manager_pick(ctx)) abort();
     int rc = __real_epoll_loop_run(ctx);
     mux_manager_uninstall(ctx);

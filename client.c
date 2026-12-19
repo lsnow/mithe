@@ -125,6 +125,10 @@ static void handle_socks5_req(connection_t *conn, server_context_t *ctx)
         return;
     }
     conn->state = cmd == SOCKS5_CMD_UDP_ASSOCIATE ? CONN_STATE_SOCKS5_UDP : CONN_STATE_INIT;
+    if (cmd == SOCKS5_CMD_CONNECT && ctx->driver && ctx->driver->connect_stream) {
+        ctx->driver->connect_stream(ctx, conn, consumed);
+        return;
+    }
     buffer_advance_read(in, consumed);
     if (cmd == SOCKS5_CMD_UDP_ASSOCIATE && buffer_avail_read(in)) {
         connection_close(conn, ctx);
