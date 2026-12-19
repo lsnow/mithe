@@ -25,11 +25,14 @@ def quiet(peer):
 
 def payload(peer, sid, expected):
     got = bytearray()
+    lengths = []
     while len(got) < len(expected):
         kind, stream, part = read(peer)
-        assert (kind, stream) == (DATA, sid) and 0 < len(part) <= 4096
+        assert (kind, stream) == (DATA, sid) and 0 < len(part) <= 16376
+        lengths.append(len(part))
         got.extend(part)
     assert got == expected
+    return lengths
 
 
 def open_stream(peer, sid, local):
@@ -70,6 +73,46 @@ def check_gates():
             peer.sendall(frame(RESET, 2) + frame(FIN, 1))
             eof(local)
             eof(other)
+
+
+def check_quantum():
+    with client() as (port, srv), request(port) as local, accept(srv) as peer:
+        assert read(peer) == (OPEN, 1, TARGET)
+        # Queue the burst behind OPEN_OK. An idle sibling must not cap it.
+        with request(port) as idle:
+            open_stream(peer, 2, idle)
+            data = os.urandom(65536)
+            local.sendall(data)
+            peer.sendall(frame(OK, 1))
+            reply(local)
+            lengths = payload(peer, 1, data)
+            assert lengths[:3] == [4096, 8192, 16376], lengths
+            quiet(peer)
+            # Control and small sibling traffic still make progress while
+            # the bulk stream waits for credit. No coalescing delay.
+            peer.sendall(frame(8, 0, b'pingtest'))
+            assert receive(peer, 16) == frame(9, 0, b'pingtest')
+            idle.sendall(b'z')
+            assert read(peer) == (DATA, 2, b'z')
+            local.sendall(data[:32768])
+            peer.sendall(update(1, 32768))
+            assert payload(peer, 1, data[:32768]) == [4096, 8192, 16376, 4104]
+            local.sendall(data[:16384])
+            peer.sendall(update(1, 16384))
+            assert payload(peer, 1, data[:16384]) == [8192, 8192]
+            local.sendall(data[:16384])
+            peer.sendall(update(1, 16384))
+            assert payload(peer, 1, data[:16384]) == [12288, 4096]
+            local.sendall(b'x' + data[:12288])
+            peer.sendall(update(1, 1))
+            assert read(peer) == (DATA, 1, b'x')
+            peer.sendall(update(1, 12288))
+            assert payload(peer, 1, data[:12288]) == [4096, 8192]
+            local.shutdown(socket.SHUT_WR)
+            assert read(peer) == (FIN, 1, b'')
+            peer.sendall(frame(FIN, 1) + frame(RESET, 2))
+            eof(local)
+            eof(idle)
 
 
 def check_rotation():
@@ -296,6 +339,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     cert, key = fixture.setup(tmp)
     server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
     check_gates()
+    check_quantum()
     check_rotation()
     check_updates()
     check_consumption()
@@ -304,4 +348,4 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     check_slow()
     check_slow(2 << 20)
     check_budget()
-    print('Mux flow: independent credits, rotation, reset accounting, slow consumers and budget OK')
+    print('Mux flow: independent credits, adaptive quanta, rotation, reset accounting, slow consumers and budget OK')

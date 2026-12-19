@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.8.3 encodes outgoing DATA in place in the isolated build.**
+**23.8.4 adapts the DATA quantum in the isolated build.**
 See [23.8.1 profiling](mux-profile.md) for the local benchmark and hotspot measurements.
 
 `mux.enabled: true` still fails validation, startup and reload. The standard
@@ -202,7 +202,7 @@ the peer's SOCKS failure code. The opening deadline starts at local admission
 and includes waiting for TLS. Timeout returns code 6 if still opening.
 
 One physical writer alternates frame input and output. It rotates through
-endpoints and pulls at most 4096 bytes per turn, retaining the encoded frame
+endpoints and pulls at most one DATA frame per turn, retaining the encoded frame
 across TLS retries. Local EPOLLET reads resume until EAGAIN. The receive queue
 is bounded by the two negotiated windows described below. FIN follows queued
 data, and the reverse direction remains usable. RESET releases only its own
@@ -265,7 +265,7 @@ Discarding unread bytes on reset restores aggregate capacity, not stream
 capacity. Late DATA crossing RESET is charged and discarded the same way.
 The sender never refunds in-flight DATA itself.
 
-The writer rotates through endpoint IDs with a maximum 4096-byte DATA quantum.
+The writer rotates through endpoint IDs after every frame.
 It skips blocked streams and alternates pending per-stream grants with data.
 This is round-robin service, not a bandwidth guarantee. Leave aggregate headroom
 above one stream window for isolation: an exhausted aggregate pauses **all**
@@ -279,6 +279,23 @@ is a logical bound, not an allocation or an RSS limit. Socket buffers, OpenSSL
 and endpoint metadata have additional costs. `tests/mux_flow.py` covers exact
 credit boundaries, rotation, stalled readers in both directions, reset
 accounting and budget reuse.
+
+## Adaptive DATA scheduling (23.8.4)
+
+Each turn still permits one frame. A different stream starts at 4096 bytes.
+If the same ID wins again after a DATA frame of at least 4096 bytes, allow
+8192 bytes; after at least 8192 bytes, allow the full 16376-byte payload.
+Use the previous endpoint frame's actual length, not the requested read size.
+A short DATA frame below 4096 or an intervening endpoint control frame
+returns the next turn to 4096. Idle siblings do not prevent growth. Streams
+alternating under contention each keep the base quantum. This uses existing
+completed-write metadata, not an additional scan or timer.
+
+Both credit balances cap every read. When a larger quantum would leave
+1–4095 bytes of credit, leave 4096 instead to avoid a tiny trailing frame.
+Never wait for a full quantum: forward a short read immediately. The pinned
+frame, control scheduling, zero-credit FIN handling and batch frame count are
+unchanged. The 4096-byte RX allocation block is independent of this policy.
 
 ## Direct DATA transmission (23.8.3)
 

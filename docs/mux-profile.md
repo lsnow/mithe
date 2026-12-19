@@ -213,3 +213,33 @@ Separate `--tool counts` runs measured the following project allocations:
 one-way measurements. The receiver still allocated one queue block per DATA
 frame in these runs. Short TCP reads can change the number of frames across
 runs. This does not imply zero-copy TLS or zero kernel copies.
+
+## Adaptive DATA quantum (23.8.4)
+
+Repeat the 23.8.3 native workloads in the same order (AB, BA, BA, AB), using
+`35645ad` as A and the adaptive scheduler as B. Both use in-place DATA and
+the default windows. These are fresh loopback medians, not comparisons with
+measurements from another session. CPU is summed across both main threads.
+
+| Workload | Fixed 4 KiB | Adaptive | CPU µs/unit before → after |
+| --- | ---: | ---: | ---: |
+| 1 stream, 512 MiB upload | 306.79 MiB/s | 400.56 MiB/s | 4691 → 3368 |
+| 1 stream, 512 MiB download | 304.63 MiB/s | 405.03 MiB/s | 4686 → 3356 |
+| 1 stream, 5000 echoes | 13577/s | 13167/s | 51.01 → 52.27 |
+| 1000 streams, one uploading 128 MiB | 217.47 MiB/s | 325.75 MiB/s | 7352 → 4648 |
+
+In separate `--tool counts` runs, 64 MiB upload used 17167 → 6109 DATA
+frames and download used 17154 → 6118. Each corresponded to one sender TLS
+write call. All DATA remained in place. The 4000-echo run still used 4000
+DATA frames per side. Echo performance varied and its median fell 3.0%.
+
+For 32 MiB upload, summary tracing minus a zero-MiB run gave 39506 → 24865
+calls across both processes for the six selected syscalls. `recvfrom` fell
+from 9161 to 3826 and `write` from 10516 to 4670. `sendto` did not fall
+(8535 → 8778): RX still drains 4 KiB blocks. The larger quantum does not
+remove this receiver cost or batch multiple DATA frames in one TLS write.
+
+With the delayed-loopback settings above (8 MiB stream, 16 MiB aggregate,
+15 ms each way, 32 MiB, three alternating rounds), medians changed from
+135.58 to 136.89 MiB/s upload and 136.52 to 140.22 MiB/s download. The large
+local gains did not carry over to this delayed workload.

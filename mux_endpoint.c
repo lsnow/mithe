@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <sys/epoll.h>
 
-#define ENDPOINT_CHUNK 4096
+#define BASE_QUANTUM 4096u
 
 static mux_streams_t *streams(mux_endpoints_t *pool)
 {
@@ -310,6 +310,23 @@ static int pull(server_context_t *ctx, endpoint_t *ep, uint8_t *buf, size_t room
     return (int)n;
 }
 
+/* The pump calls prepare only after the previous frame has finished. Its
+ * metadata tells us whether the same stream won another round without an
+ * intervening endpoint frame. No extra scan or per-stream history needed. */
+static size_t data_room(const mux_endpoints_t *pool, const endpoint_t *ep)
+{
+    size_t room = ep->credit.send < pool->credit.send ? ep->credit.send : pool->credit.send;
+    size_t quantum = BASE_QUANTUM;
+    if (pool->writing_type == MUX_DATA && pool->writing_id == ep->id) {
+        if (pool->writing_length >= 2 * BASE_QUANTUM) quantum = MUX_PAYLOAD_MAX;
+        else if (pool->writing_length >= BASE_QUANTUM) quantum = 2 * BASE_QUANTUM;
+    }
+    if (room <= quantum) return room;
+    /* Avoid leaving a tiny tail (e.g. eight bytes at a 16 KiB boundary). */
+    if (quantum > BASE_QUANTUM && room - quantum < BASE_QUANTUM) return room - BASE_QUANTUM;
+    return quantum;
+}
+
 /* Pull at most one quantum when TLS has a free output slot. A paused
  * endpoint keeps its ET readiness until the next usable credit grant. */
 static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
@@ -347,8 +364,7 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
     if (ep->local) {
         if (!ep->confirmed) return 0;
         bool due = !ep->remote_fin && mux_credit_due(&ep->credit);
-        size_t room = ep->credit.send < pool->credit.send ? ep->credit.send : pool->credit.send;
-        if (room > ENDPOINT_CHUNK) room = ENDPOINT_CHUNK;
+        size_t room = data_room(pool, ep);
         if (due && (!ep->prefer_data || !room || !ep->readable || ep->local->read_eof)) {
             ep->prefer_data = true;
             return grant(pool, &ep->credit, ep->id);
