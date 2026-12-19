@@ -53,6 +53,7 @@ function cards(id, sections, s) {
   }
 }
 function security(mode, s) {
+  el('warning').textContent = '';
   el('security').hidden = s.tls12 === undefined;
   if (el('security').hidden) return;
   const client = mode === 'client';
@@ -61,9 +62,12 @@ function security(mode, s) {
   const policy = el('policy');
   policy.classList.toggle('warn', client ? !verified : remaining <= 14*86400);
   if (client) {
+    if (!verified) el('warning').textContent = '服务器身份验证未完全开启，请检查证书验证设置。';
+    else if (s.peer_expiring > 0) el('warning').textContent = '曾连接到证书即将过期的服务器，请确认是否已续期。';
     policy.textContent = `证书链验证${s.verify_chain_enabled ? '开启' : '关闭'} · 主机名验证${s.verify_name_enabled ? '开启' : '关闭'} · 证书剩余 ≤ 14 天的完整握手 ${s.peer_expiring} 次`;
   } else {
     policy.textContent = remaining ? `当前服务端证书剩余 ${Math.floor(remaining/86400)} 天 ${Math.floor(remaining/3600)%24} 小时` : '当前服务端证书已过期或有效期不可用';
+    if (remaining <= 14*86400) el('warning').textContent = policy.textContent + '，请检查证书续期。';
   }
   const sections = [
     ['协议版本', {tls12:'TLS 1.2', tls13:'TLS 1.3', tls_version_other:'其他'}],
@@ -128,11 +132,15 @@ function monitoring(r, p, mode) {
 function render(status, s, writable, resources, perf) {
   const seconds = Number(s.uptime_s);
   el('title').textContent = (status.mode === 'client' ? '客户端' : '服务端') + ' · ' + status.version;
-  el('meta').textContent = `PID ${status.pid} · 运行 ${Math.floor(seconds/3600)} 小时 ${Math.floor(seconds/60)%60} 分钟 · ${writable ? '允许重载' : '只读'}`;
+  const meta = [writable ? '允许重载' : '只读'];
+  if (resources?.cpu_bp != null) meta.push(`CPU ${(resources.cpu_bp / 100).toFixed(2)}%`);
+  if (resources?.rss_kib != null) meta.push('内存 ' + bytes(resources.rss_kib * 1024));
+  el('meta').textContent = meta.join(' · ');
   el('reload').hidden = !writable;
   el('summary').replaceChildren();
-  for (const [name,value] of [['活跃连接',`${s.active} / ${s.limit}`],['UDP 会话',s.udp],
-                               ['TCP 累计上传',bytes(Number(s.tcp_up))],['TCP 累计下载',bytes(Number(s.tcp_down))]]) {
+  const uptime = seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds/3600)} 小时 ${Math.floor(seconds/60)%60} 分钟`;
+  for (const [name,value] of [['当前连接数',s.active],['运行时间',uptime],
+                               ['累计上传',bytes(Number(s.tcp_up))],['累计下载',bytes(Number(s.tcp_down))]]) {
     const card = node('section','');
     card.append(node('small',name), node('b',value));
     el('summary').append(card);
@@ -140,7 +148,7 @@ function render(status, s, writable, resources, perf) {
   cards('groups',groups,s);
   security(status.mode,s);
   monitoring(resources,perf,status.mode);
-  const raw = {...s};
+  const raw = {pid:status.pid,...s};
   for (const [group,values] of [['resources',resources],['performance',perf]]) {
     for (const [k,v] of Object.entries(values ?? {})) raw[group+'.'+k] = v;
   }
@@ -173,7 +181,8 @@ function disconnect() {
   el('usage').removeAttribute('title');
   el('token').value = '';
   el('state').textContent = '未连接';
-  el('result').textContent = el('error').textContent = '';
+  el('advanced').open = el('allMetrics').open = false;
+  el('warning').textContent = el('result').textContent = el('error').textContent = '';
   el('dashboard').hidden = true;
   for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates','usage','resources','performance','scale']) el(id).replaceChildren();
   el('suites').querySelector('dl').replaceChildren();

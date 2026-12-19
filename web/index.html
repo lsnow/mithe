@@ -24,11 +24,12 @@
       <nav><button id="refresh">刷新</button> <button id="reload" hidden>重载配置</button> <button id="logout">断开</button></nav>
     </div>
     <p id="result" role="status"></p>
+    <p id="warning" role="status"></p>
     <div class="overview">
       <div class="grid" id="summary"></div>
       <section class="traffic">
         <div class="bar">
-          <div class="heading"><h2>TCP 实时速率</h2><small>近 30 次 · 每 2 秒刷新</small></div>
+          <div class="heading"><h2>实时网速</h2><small>仅统计 TCP 流量 · 每 2 秒刷新</small></div>
           <span id="rates"></span>
         </div>
         <svg viewBox="0 0 800 108" preserveAspectRatio="none" role="img" aria-label="最近 30 次采样的上传与下载速率">
@@ -36,25 +37,28 @@
         </svg>
       </section>
     </div>
-    <div id="monitor" class="grid" hidden>
-      <section class="traffic">
-        <div class="bar"><h2>资源趋势</h2><span id="usage"></span></div>
-        <svg viewBox="0 0 800 108" preserveAspectRatio="none" role="img" aria-label="最近 30 次 CPU 与常驻内存采样，分别按峰值缩放">
-          <polyline id="cpu"></polyline><polyline id="rss"></polyline>
-        </svg>
-        <small id="scale"></small>
+    <details id="advanced">
+      <summary>高级统计</summary>
+      <div id="monitor" class="grid" hidden>
+        <section class="traffic">
+          <div class="bar"><h2>资源趋势</h2><span id="usage"></span></div>
+          <svg viewBox="0 0 800 108" preserveAspectRatio="none" role="img" aria-label="最近 30 次 CPU 与常驻内存采样，分别按峰值缩放">
+            <polyline id="cpu"></polyline><polyline id="rss"></polyline>
+          </svg>
+          <small id="scale"></small>
+        </section>
+        <section><h2>进程资源</h2><dl id="resources"></dl></section>
+        <section><h2>连接性能</h2><dl id="performance"></dl></section>
+      </div>
+      <div id="groups" class="grid"></div>
+      <section id="security" hidden>
+        <div class="bar"><h2>TLS 安全状态</h2><p id="policy"></p></div>
+        <div id="negotiated" class="grid"></div>
+        <div id="suites" hidden><h3>已协商密码套件</h3><dl></dl></div>
+        <small>按成功握手累计，含恢复会话和预连接。重载不会清零。</small>
       </section>
-      <section><h2>进程资源</h2><dl id="resources"></dl></section>
-      <section><h2>连接性能</h2><dl id="performance"></dl></section>
-    </div>
-    <div id="groups" class="grid"></div>
-    <section id="security" hidden>
-      <div class="bar"><h2>TLS 安全状态</h2><p id="policy"></p></div>
-      <div id="negotiated" class="grid"></div>
-      <div id="suites" hidden><h3>已协商密码套件</h3><dl></dl></div>
-      <small>按成功握手累计，含恢复会话和预连接。重载不会清零。</small>
-    </section>
-    <details><summary>全部统计指标</summary><dl id="raw"></dl></details>
+      <details id="allMetrics"><summary>全部统计指标</summary><dl id="raw"></dl></details>
+    </details>
   </div>
   <p id="error" role="alert"></p>
 </main>
