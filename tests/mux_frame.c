@@ -113,6 +113,12 @@ static void check_wire(void)
     static uint8_t max[MUX_PAYLOAD_MAX];
     for (size_t i = 0; i < sizeof(max); i++) max[i] = (uint8_t)i;
     check_splits(&(mux_frame_t){MUX_DATA, UINT32_MAX, max, sizeof(max)});
+    uint8_t direct[MUX_FRAME_MAX];
+    frame = (mux_frame_t){MUX_DATA, UINT32_MAX, direct + MUX_HEADER_SIZE, sizeof(max)};
+    memcpy(direct + MUX_HEADER_SIZE, max, sizeof(max));
+    CHECK(mux_frame_encode(direct, sizeof(direct), &frame) == sizeof(direct));
+    CHECK(!memcmp(direct + MUX_HEADER_SIZE, max, sizeof(max)));
+    CHECK(!memcmp(direct, (uint8_t[]){1, 4, 0x3f, 0xf8, 255, 255, 255, 255}, MUX_HEADER_SIZE));
 }
 
 static void reject(const uint8_t *wire, size_t n)

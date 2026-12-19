@@ -12,7 +12,7 @@
 static volatile sig_atomic_t snapshot;
 static __thread struct {
     uint64_t allocations, allocated_bytes, frees;
-    uint64_t tls_reads, tls_writes, tls_bytes, data_frames, updates;
+    uint64_t tls_reads, tls_writes, tls_bytes, data_frames, inplace_frames, updates;
     uint64_t sends, receives, waits;
 } counts;
 
@@ -85,7 +85,10 @@ size_t __real_mux_frame_encode(uint8_t *dst, size_t size, const mux_frame_t *fra
 size_t __wrap_mux_frame_encode(uint8_t *dst, size_t size, const mux_frame_t *frame)
 {
     size_t n = __real_mux_frame_encode(dst, size, frame);
-    if (n && frame->type == MUX_DATA) counts.data_frames++;
+    if (n && frame->type == MUX_DATA) {
+        counts.data_frames++;
+        if (frame->payload == dst + MUX_HEADER_SIZE) counts.inplace_frames++;
+    }
     if (n && frame->type == MUX_WINDOW_UPDATE) counts.updates++;
     return n;
 }
@@ -98,10 +101,10 @@ int __wrap_epoll_wait(int fd, struct epoll_event *events, int limit, int timeout
 #define FIELD(name) " " #name "=%" PRIu64
         fprintf(stderr, "profile" FIELD(allocations) FIELD(allocated_bytes) FIELD(frees)
                 FIELD(tls_reads) FIELD(tls_writes) FIELD(tls_bytes) FIELD(data_frames)
-                FIELD(updates) FIELD(sends) FIELD(receives) FIELD(waits) "\n",
+                FIELD(inplace_frames) FIELD(updates) FIELD(sends) FIELD(receives) FIELD(waits) "\n",
                 counts.allocations, counts.allocated_bytes, counts.frees,
                 counts.tls_reads, counts.tls_writes, counts.tls_bytes, counts.data_frames,
-                counts.updates, counts.sends, counts.receives, counts.waits);
+                counts.inplace_frames, counts.updates, counts.sends, counts.receives, counts.waits);
 #undef FIELD
     }
     counts.waits++;

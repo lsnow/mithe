@@ -191,6 +191,16 @@ mux_stream_result_t mux_stream_reset(mux_streams_t *set, uint32_t id)
     return s ? remove_stream(set, s) : MUX_STREAM_UNKNOWN;
 }
 
+mux_stream_result_t mux_stream_tx_progress(mux_streams_t *set, uint32_t id, uint64_t now)
+{
+    mux_stream_t *s = lookup(set, id);
+    if (!s) return MUX_STREAM_UNKNOWN;
+    /* Direct DATA must never overtake queued bytes or a local FIN. */
+    if (s->opening || s->queue[MUX_TX].sealed || s->queue[MUX_TX].bytes) return MUX_STREAM_INVALID;
+    touch(set, s, now);
+    return MUX_STREAM_OK;
+}
+
 /* Allocate all missing blocks before touching the live queue. A failed
  * allocation leaves the current head span and both byte counters intact. */
 static bool append_blocks(stream_queue_t *q, const uint8_t *data, size_t length)

@@ -166,6 +166,33 @@ static void check_fin(mux_direction_t first)
     mux_streams_free(set);
 }
 
+static void check_direct_tx(void)
+{
+    mux_config_t cfg = mux_config_defaults(false);
+    mux_streams_t *set = mux_streams_new(&cfg, false, 0, 10);
+    uint32_t id;
+    CHECK(set);
+    OK(mux_stream_create(set, 0, &id));
+    INVALID(mux_stream_tx_progress(set, id, 1));
+    OK(mux_stream_confirm(set, id, 2));
+    OK(mux_stream_append(set, id, MUX_TX, bytes, 1, 3));
+    INVALID(mux_stream_tx_progress(set, id, 4));
+    OK(mux_stream_consume(set, id, MUX_TX, 1, 5));
+    OK(mux_stream_fin(set, id, MUX_RX, 6));
+    fail_at = 1;
+    OK(mux_stream_tx_progress(set, id, 12));
+    CHECK(!mux_stream_expire_one(set, 16));
+    OK(mux_stream_tx_progress(set, id, 20));
+    CHECK(!mux_stream_expire_one(set, 22));
+    CHECK(fail_at == 1 && !mux_streams_buffered(set, MUX_TX));
+    fail_at = 0;
+    OK(mux_stream_fin(set, id, MUX_TX, 23));
+    INVALID(mux_stream_tx_progress(set, id, 24));
+    CHECK(mux_stream_expire_one(set, 33) == id);
+    CHECK(mux_stream_tx_progress(set, id, 34) == MUX_STREAM_UNKNOWN);
+    mux_streams_free(set);
+}
+
 static void check_timeouts(void)
 {
     mux_config_t cfg = mux_config_defaults(true);
@@ -259,6 +286,7 @@ int main(void)
     check_buffers();
     check_fin(MUX_TX);
     check_fin(MUX_RX);
+    check_direct_tx();
     check_timeouts();
     check_frames();
     check_churn();

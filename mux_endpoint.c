@@ -363,11 +363,15 @@ static size_t prepare(server_context_t *ctx, endpoint_t *ep, int64_t now)
             if (mux_stream_fin(set, ep->id, MUX_TX, now) != MUX_STREAM_OK) goto error;
             f.type = MUX_FIN;
         } else {
-            if (n < 0 || mux_stream_append(set, ep->id, MUX_TX, buf, (size_t)n, now) != MUX_STREAM_OK) goto error;
-            f.type = MUX_DATA;
-            f.length = mux_stream_peek(set, ep->id, MUX_TX, &f.payload);
+            if (n < 0 || mux_stream_tx_progress(set, ep->id, now) != MUX_STREAM_OK) goto error;
+            /* pull() already filled the transport's pinned payload. The pump
+             * cannot reuse it or schedule FIN until this write completes. */
+            f = (mux_frame_t){MUX_DATA, ep->id, buf, (size_t)n};
+            size_t size = encode(pool, &f);
+            if (!size) goto error;
             ep->credit.send -= f.length;
             pool->credit.send -= f.length;
+            return size;
         }
         return encode(pool, &f);
     }
@@ -414,7 +418,7 @@ void mux_endpoint_written(server_context_t *ctx, mux_endpoints_t *pool, int64_t 
     } else if (pool->writing_type == MUX_FIN) {
         committed(ctx, ep, MUX_TX, now);
     } else if (pool->writing_type == MUX_DATA) {
-        mux_stream_consume(streams(pool), ep->id, MUX_TX, pool->writing_length, now);
+        mux_stream_tx_progress(streams(pool), ep->id, now);
         if (pool->targets) ctx->downstream_bytes += pool->writing_length;
         else ctx->upstream_bytes += pool->writing_length;
     }

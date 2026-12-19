@@ -76,7 +76,9 @@ size_t mux_frame_encode(uint8_t *dst, size_t capacity, const mux_frame_t *frame)
         return 0;
     }
     /* Allow callers to prepend a header to a payload already in dst. */
-    if (frame->length) memmove(dst + MUX_HEADER_SIZE, frame->payload, frame->length);
+    if (frame->length && frame->payload != dst + MUX_HEADER_SIZE) {
+        memmove(dst + MUX_HEADER_SIZE, frame->payload, frame->length);
+    }
     dst[0] = MUX_FRAME_VERSION;
     dst[1] = (uint8_t)frame->type;
     dst[2] = (uint8_t)(frame->length >> 8);

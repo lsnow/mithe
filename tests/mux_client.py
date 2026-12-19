@@ -117,13 +117,15 @@ def check_pair():
 
 def check_bulk():
     data = os.urandom(2 * 1024 * 1024 + 111)
-    with client() as (port, srv), request(port, early=data[:900]) as a, accept(srv) as peer:
+    # Pipeline more than two DATA quanta, then switch to direct socket reads.
+    early = 2 * 4096 + 111
+    with client() as (port, srv), request(port, early=data[:early]) as a, accept(srv) as peer:
         assert read(peer) == (OPEN, 1, TARGET)
         peer.sendall(frame(OK, 1))
         reply(a)
         got = bytearray()
         with ThreadPoolExecutor(1) as pool:
-            writer = pool.submit(a.sendall, data[900:])
+            writer = pool.submit(a.sendall, data[early:])
             while len(got) < len(data):
                 kind, sid, part = read(peer)
                 assert (kind, sid) == (DATA, 1) and part

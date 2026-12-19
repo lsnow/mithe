@@ -181,3 +181,35 @@ This compares the **combined** effect of a higher ceiling, send ramp and
 larger batches, not the benefit of the ramp in isolation. The unchanged
 1 MiB configuration did not show a comparable gain. Standard mode was still
 faster in this test.
+
+## In-place DATA encoding (23.8.3)
+
+Compare `0372fe9` with the direct TX path using separate Make Release builds
+on the same host. Use the `run` function above with default windows, two mux
+transports and no added delay. Run each native workload four times per build,
+reversing build order between pairs of rounds (AB, BA, BA, AB). The table
+reports medians; CPU is summed across both event loops before aggregation.
+
+| Workload | Before | Direct TX | CPU µs/unit before → after |
+| --- | ---: | ---: | ---: |
+| 1 stream, 512 MiB upload | 274.57 MiB/s | 281.93 MiB/s | 5152 → 5025 |
+| 1 stream, 512 MiB download | 292.97 MiB/s | 286.35 MiB/s | 4869 → 4927 |
+| 1 stream, 5000 echoes | 12511/s | 12120/s | 53.67 → 54.83 |
+| 1000 streams, one uploading 128 MiB | 191.72 MiB/s | 208.47 MiB/s | 8199 → 7628 |
+
+The consistent change is allocation count, not throughput. Native samples
+overlap, and the download and echo medians were lower after the change.
+Separate `--tool counts` runs measured the following project allocations:
+
+| Workload | Before, both peers | After, both peers | In-place DATA / all DATA after |
+| --- | ---: | ---: | ---: |
+| 1 stream, 64 MiB upload | 34380 | 17163 | 17163 / 17163 |
+| 1 stream, 64 MiB download | 34366 | 17184 | 17184 / 17184 |
+| 1 stream, 4000 echoes | 16000 | 8000 | 8000 / 8000 |
+| 1000 streams, one uploading 64 MiB | 33586 | 16415 | 16415 / 16415 |
+
+`inplace_frames` counts encoded DATA frames whose payload already starts at
+`dst + MUX_HEADER_SIZE`. The sending process allocated no blocks during the
+one-way measurements. The receiver still allocated one queue block per DATA
+frame in these runs. Short TCP reads can change the number of frames across
+runs. This does not imply zero-copy TLS or zero kernel copies.

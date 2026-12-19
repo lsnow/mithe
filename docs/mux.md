@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.8.2 adds optional adaptive send windows in the isolated build.**
+**23.8.3 encodes outgoing DATA in place in the isolated build.**
 See [23.8.1 profiling](mux-profile.md) for the local benchmark and hotspot measurements.
 
 `mux.enabled: true` still fails validation, startup and reload. The standard
@@ -279,6 +279,22 @@ is a logical bound, not an allocation or an RSS limit. Socket buffers, OpenSSL
 and endpoint metadata have additional costs. `tests/mux_flow.py` covers exact
 credit boundaries, rotation, stalled readers in both directions, reset
 accounting and budget reuse.
+
+## Direct DATA transmission (23.8.3)
+
+The endpoint reads directly into the transport output buffer after the eight
+header bytes. Previously it copied those bytes into a TX queue block and
+back to the same buffer. Now `mux_frame_encode` validates the frame and writes
+only the header when the payload is already in place. Pipelined SOCKS bytes
+still need one copy from the handshake buffer. RX still uses queued blocks.
+
+The pump owns one pending frame and its TLS offset. A successful encode
+reserves both credits once; retries reuse the same bytes, even if an endpoint
+is retired. No next DATA or FIN can overtake that frame. Local reads and
+completed writes refresh the stream timer via `mux_stream_tx_progress`.
+Only completion updates traffic totals for a live endpoint. The generic TX
+queue API remains available, but direct sends cannot bypass queued bytes.
+The fixed transport buffer is not included in per-stream queued byte counts.
 
 ## Adaptive send windows (23.8.2)
 
