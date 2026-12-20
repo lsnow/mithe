@@ -12,8 +12,8 @@ bool mux_manager_install(server_context_t *ctx);
 void mux_manager_uninstall(server_context_t *ctx);
 void mux_client_enable(server_context_t *ctx);
 
-/* Demand-driven: reserve up to mux.connections including pending dials.
- * Idle retirement does not immediately create replacement sockets. */
+/* Demand-driven: start the floor, then grow on admission pressure.
+ * Pending dials occupy slots; draining transports do not. */
 void mux_manager_fill(server_context_t *ctx);
 size_t mux_manager_count(const server_context_t *ctx);
 mux_transport_t *mux_manager_pick(server_context_t *ctx);

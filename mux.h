@@ -19,7 +19,8 @@ typedef struct mux_stream mux_stream_t;
  * buffer allocations; intervals are in seconds. */
 typedef struct {
     bool enabled;
-    int connections; /* Client only; zero on the server. */
+    /* Client only. A zero floor selects the legacy fixed-size policy. */
+    int min_connections, max_connections;
     int max_streams;
     int stream_window;
     int connection_window;

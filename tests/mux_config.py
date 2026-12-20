@@ -55,6 +55,14 @@ def check_config(work, cert, key):
                         {'idle_timeout': -1}, {'idle_timeout': 86401}, {'keepalive_interval': 3601},
                         {'keepalive_interval': '30'}):
             check(dict(base, mux=invalid))
+        for limits in (dict(min_connections=2), dict(max_connections=2),
+                       dict(min_connections=3, max_connections=16)):
+            check(dict(base, mux=limits), mode == 'client')
+        for limits in (dict(min_connections=0), dict(min_connections=1), dict(max_connections=1),
+                       dict(min_connections=3, max_connections=2), dict(max_connections=17),
+                       dict(min_connections=True), dict(max_connections=2.5),
+                       dict(connections=2, min_connections=2), dict(max_connections=4, connections=2)):
+            check(dict(base, mux=limits))
         for n in (0, 1, 16, 17):
             check(dict(base, mux=dict(connections=n)), mode == 'client' and 1 <= n <= 16)
 

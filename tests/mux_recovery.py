@@ -61,6 +61,37 @@ def check_boundary():
         eof(a)
 
 
+def check_elastic_floor():
+    # No eager dial. Three pending slots satisfy a custom floor; further
+    # arrivals during authentication must not create a fourth transport.
+    with listener() as srv, tempfile.TemporaryFile() as log, \
+            proxy(work, 'client', fixture.tls, srv.getsockname()[1], stderr=log,
+                  mux=dict(min_connections=3, max_connections=4, max_streams=4,
+                           keepalive_interval=0)) as (port, proc):
+        wait_stats(proc, log, dial_started=0)
+        with request(port) as a, request(port) as b, request(port) as c:
+            wait_stats(proc, log, active=3, dial_started=3)
+            check_floor_peers(srv, proc, log, (a, b, c))
+
+
+def check_floor_peers(srv, proc, log, locals_):
+    with accept(srv) as one, accept(srv) as two, accept(srv) as three:
+        for peer in (one, two, three):
+            assert read(peer) == (OPEN, 1, TARGET)
+            peer.sendall(frame(OK, 1))
+        for local in locals_:
+            reply(local)
+        wait_stats(proc, log, dial_started=3, tls_ok=3)
+        one.sendall(goaway(1))
+        with accept(srv) as replacement:
+            quiet(replacement)
+            wait_stats(proc, log, dial_started=4, tls_ok=4)
+            # Draining stream stays on its original transport, without replay.
+            one.sendall(frame(DATA, 1, b'old'))
+            ready = select.select(locals_, [], [], 3)[0]
+            assert len(ready) == 1 and receive(ready[0], 3) == b'old'
+
+
 def check_final_queue():
     # Hold the SOCKS receiver until the final FIN is queued behind DATA.
     # close_notify must not throw away the bytes still waiting for EPOLLOUT.
@@ -281,6 +312,7 @@ def main(tmp):
     server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
     limits = dict(connections=1, keepalive_interval=0)
     check_boundary()
+    check_elastic_floor()
     check_final_queue()
     check_recovery()
     check_rejected_replacement()

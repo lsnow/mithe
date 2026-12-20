@@ -218,15 +218,22 @@ static int read_tcp(sjson_node *obj, config_t *cfg)
 static int read_mux(sjson_node *obj, config_t *cfg)
 {
     if (obj->tag != SJSON_OBJECT) return invalid("mux");
+    bool fixed = sjson_find_member(obj, "connections") != NULL;
+    bool elastic = sjson_find_member(obj, "min_connections") || sjson_find_member(obj, "max_connections");
+    if ((fixed || elastic) && cfg->run_type == RUN_SERVER) return invalid("mux connection counts (client only)");
+    if (fixed && elastic) return invalid("mux.connections conflicts with min_connections/max_connections");
     sjson_node *node;
     sjson_foreach(node, obj) {
         if (sjson_find_member(obj, node->key) != node) return invalid("duplicate mux key");
         FLAG(cfg->mux, enabled)
-        if (!strcmp(node->key, "connections") && cfg->run_type == RUN_SERVER) {
-            return invalid("mux.connections (client only)");
+        if (!strcmp(node->key, "connections")) {
+            if (!integer(node, 1, MUX_CONNECTIONS_MAX)) return invalid("mux.connections");
+            cfg->mux.min_connections = 0;
+            cfg->mux.max_connections = (int)node->number_;
+            continue;
         }
-        /* Check JSON types and conversion here. mux.c owns the policy limits. */
-        NUMBER(cfg->mux, connections, 0, INT_MAX)
+        NUMBER(cfg->mux, min_connections, 2, MUX_CONNECTIONS_MAX)
+        NUMBER(cfg->mux, max_connections, 2, MUX_CONNECTIONS_MAX)
         NUMBER(cfg->mux, max_streams, 0, INT_MAX)
         NUMBER(cfg->mux, stream_window, 0, INT_MAX)
         NUMBER(cfg->mux, connection_window, 0, INT_MAX)

@@ -5,7 +5,8 @@ mux_config_t mux_config_defaults(bool server)
 {
     return (mux_config_t){
         .enabled = false,
-        .connections = server ? 0 : 2,
+        .min_connections = server ? 0 : 2,
+        .max_connections = server ? 0 : 4,
         .max_streams = 128,
         .stream_window = 64 * 1024,
         .connection_window = 1024 * 1024,
@@ -16,8 +17,11 @@ mux_config_t mux_config_defaults(bool server)
 
 const char *mux_config_error(const mux_config_t *mux, bool server)
 {
-    if (server ? mux->connections != 0 : (mux->connections < 1 || mux->connections > MUX_CONNECTIONS_MAX)) {
-        return "mux.connections";
+    if (server ? mux->max_connections != 0 : (mux->max_connections < 1 || mux->max_connections > MUX_CONNECTIONS_MAX)) {
+        return "mux.max_connections";
+    }
+    if (mux->min_connections && (mux->min_connections < 2 || mux->min_connections > mux->max_connections)) {
+        return "mux.min_connections (must be 2 through mux.max_connections)";
     }
     if (mux->max_streams < 1 || mux->max_streams > MUX_STREAMS_MAX) return "mux.max_streams";
     if (mux->stream_window < MUX_STREAM_WINDOW_MIN || mux->stream_window > MUX_STREAM_WINDOW_MAX) return "mux.stream_window";

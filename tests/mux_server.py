@@ -211,6 +211,42 @@ def check_monitor():
             check_metrics(path, 1, 0, 2, 2, 1)
 
 
+def check_elastic():
+    # The server negotiates two streams per transport, not the client's 128.
+    path = work / 'elastic.sock'
+    with server(mux=dict(max_streams=2, idle_timeout=0)) as (port, _, _), listener() as target, \
+            tempfile.TemporaryFile() as log, proxy(work, 'client', dict(cert=cert, sni='localhost'), port,
+                stderr=log, control_socket=str(path), mux=dict(idle_timeout=1)) as (client, proc):
+        wait_stats(proc, log, dial_started=0)
+        with tunnel(client, target) as (a, b):
+            check_metrics(path, 2, 1, 1, 1, 0)
+            with ExitStack() as burst:
+                for count, physical in enumerate((2, 2, 3, 4, 4, 4, 4), start=2):
+                    burst.enter_context(tunnel(client, target))
+                    check_metrics(path, physical, count, count, count, 0)
+                with request(client, endpoint(HOST, target.getsockname()[1])) as extra:
+                    reply(extra, 1)
+                wait_stats(proc, log, dial_started=4, active=8)
+            # Several slots expire together. Keep the busy stream and an idle spare.
+            check_metrics(path, 2, 1, 8, 8, 1)
+            a.sendall(b'live')
+            assert receive(b, 4) == b'live'
+        time.sleep(1.7)
+        check_metrics(path, 2, 0, 8, 8, 1)
+        with tunnel(client, target), ExitStack() as burst:
+            check_metrics(path, 2, 1, 8, 9, 1)
+            wait_stats(proc, log, dial_started=4, tls_ok=4)
+            # Re-grow under a burst while TLS handshakes are pending. The
+            # last negotiated limit prevents overbooking a single new dial.
+            addr = endpoint(HOST, target.getsockname()[1])
+            clients = [burst.enter_context(request(client, addr)) for _ in range(7)]
+            for local in clients:
+                reply(local)
+                burst.enter_context(target.accept()[0])
+            check_metrics(path, 4, 8, 8, 16, 1)
+            wait_stats(proc, log, dial_started=6, tls_ok=6)
+
+
 def check_deadlines():
     with patch.dict(os.environ, TEST_DIAL_STALL='v6'), \
             server(dial_timeout=1, tcp=dict(happy_eyeballs_delay=30)) as (port, proc, log), \
@@ -299,6 +335,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     check_dns_cancel()
     check_limits()
     check_monitor()
+    check_elastic()
     check_deadlines()
     check_idle()
     check_pair()

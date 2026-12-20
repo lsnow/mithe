@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.9 exposes five mux lifecycle metrics in the isolated build.**
+**The isolated client now scales from two to four physical transports by default.**
 See the [cross-build results](mux-compare.md) for throughput, latency and resource trade-offs,
 and [profiling](mux-profile.md) for individual changes and hotspot measurements.
 
@@ -49,12 +49,46 @@ keys are errors. The two timer settings are independent of top-level timeouts.
 | Key | Default | Allowed values and intended scope |
 | --- | ---: | --- |
 | `enabled` | false | Boolean; only false is supported in this build. |
-| `connections` | 2 | Client only, 1–16 physical transports. Omit on servers. |
+| `min_connections` | 2 | Client only, 2–16. Minimum pool size after first use, not startup preconnect. |
+| `max_connections` | 4 | Client only, `min_connections`–16. Independent of the top-level connection limit. |
+| `connections` | omitted | Legacy fixed client pool, 1–16. Mutually exclusive with both elastic settings. |
 | `max_streams` | 128 | 1–1024 live streams per transport, including opening and half-closed streams. |
 | `stream_window` | 65536 | 16384–16777216 bytes per stream. Above 1 MiB enables adaptive sending. |
 | `connection_window` | 1048576 | At least `stream_window`, at most 16777216 bytes of aggregate receive credit per transport. |
 | `idle_timeout` | 60 | 0–86400 seconds with no streams; 0 disables idle retirement. |
 | `keepalive_interval` | 30 | 0–3600 seconds; 0 disables probes. Probes do not extend idle lifetime. |
+
+### Elastic client pool
+
+The reserved client configuration below selects the default policy. It does
+not turn on mux in `trojan`. Only the isolated harness installs the driver.
+
+```json
+{"mux":{"enabled":false,"min_connections":2,"max_connections":4,"max_streams":128,"idle_timeout":60}}
+```
+
+- Start with no sockets. The first SOCKS TCP request in a generation starts
+  the floor. Each admission counts occupied endpoints plus the new request.
+  Above 75% of total slot capacity, start at most one additional dial, up to
+  the ceiling. At 128 streams per transport, sustained opens trigger the third
+  and fourth dials at streams 193 and 289. Byte rates do not drive this policy.
+- Pending dials count toward the ceiling. Estimate their capacity from the
+  last authenticated negotiation in this generation (otherwise the configured
+  limit), then use their own offer when available. Actual negotiated limits
+  always apply; reservations are not guarantees. Existing streams never move.
+- After the idle timeout, retire only empty transports. Wait for pending dials
+  to finish, preserve the ready floor and require occupancy after removal to
+  be at most 75%. Recheck after every retirement, even in the same sweep.
+- The floor is a client target, not an availability guarantee. DNS/TCP retry
+  backoff, TLS failures, peer GOAWAY, resource limits and reload can temporarily
+  leave fewer usable slots. An authenticated loss or GOAWAY can trigger a
+  replacement after backoff even without new requests. The server independently
+  enforces its idle timeout, including on the client's last two sockets. To
+  avoid periodic server-initiated retirement on a trusted idle deployment,
+  set **server** `mux.idle_timeout` to zero and keep heartbeats enabled.
+- Explicit `connections` preserves the earlier policy: fill all configured
+  slots on demand and allow every idle transport to retire. The cross-build
+  benchmarks specify this key to keep physical counts comparable.
 
 ## Frame format (v1)
 
@@ -155,7 +189,7 @@ The caller owns sockets and must route any delayed callbacks by transport and ID
 
 `mux_manager_install` attaches a registry to one event loop. On demand,
 `mux_manager_fill` reserves slots **before** starting asynchronous DNS and TCP.
-Pending and ready sockets share the `connections` limit. The client uses the
+Pending and ready sockets share the configured ceiling. The client uses the
 normal dialer, address races and TLS policy. A candidate emitting a TFO
 ClientHello inherits the owner's transport selection. `mux_manager_pick`
 returns the least loaded ready transport in the current generation that still
@@ -434,10 +468,10 @@ Each client slot has its own monotonic retry deadline. A failed attempt blocks
 new dials in that slot for 1, 2, 4, 8, 16, then at most 30 seconds per failure.
 Authentication and version confirmation reset the delay. When an in-use
 transport breaks, close only its endpoints and schedule a replacement on the
-next eligible sweep. The replacement starts empty: there is no stream migration,
+next eligible sweep if the pool still needs the slot. The replacement starts empty: there is no stream migration,
 OPEN retry or application-data replay. DNS/TCP failures of the replacement
 continue the automatic backoff. TLS or negotiation failure stops automatic
-retry. Initial and idle dials are demand-driven. A request with no eligible
+retry. Initial dials are demand-driven. A request with no eligible
 ready or connecting slot receives SOCKS general failure instead of bypassing
 backoff. Other slots remain usable.
 
@@ -452,7 +486,7 @@ and RESET. Exhausting the ID space starts a drain rather than wrapping.
 Successful reload cancels old incomplete handshakes, clears retry timers and
 drains ready transports under the original generation. Failed reload leaves
 both streams and timers intact. A draining client transport releases its slot
-but retains its admission charge. At most `connections + 16` physical client
+but retains its admission charge. At most `pool ceiling + 16` physical client
 transports may coexist, including overlap during reload or GOAWAY. Existing
 stream idle deadlines still apply. Process shutdown additionally imposes the
 configured `shutdown_timeout`; a second termination signal forces exit.

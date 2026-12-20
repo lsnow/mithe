@@ -48,6 +48,7 @@ typedef struct {
     transport_driver_t driver; /* First: ctx->driver points to this member. */
     LIST_HEAD(, mux_transport) list;
     size_t count, targets, reserved;
+    int last_stream_limit; /* Estimate for elastic dials before the next offer. */
     slot_t slots[MUX_CONNECTIONS_MAX];
 } manager_t;
 
@@ -99,10 +100,10 @@ static void detach(server_context_t *ctx, connection_t *conn)
     if (t->slot) {
         slot_t *slot = t->slot;
         slot->active = NULL;
-        /* Replace a lost in-use socket, not its requests. Only DNS/TCP
+        /* Elastic idle losses may also need a floor replacement. Only DNS/TCP
          * failures of a replacement keep the automatic retry chain alive. */
         slot->recover = ctx->running == 1 && conn->config == ctx->config && !t->protocol_error &&
-            ((t->phase == READY && t->pool.count) ||
+            ((t->phase == READY && (t->pool.count || ctx->config->mux.min_connections)) ||
              (slot->recover && t->phase == DIALING && !conn->tls_started_us));
         backoff(slot);
     }
@@ -188,6 +189,7 @@ static bool ready(server_context_t *ctx, mux_transport_t *t, int64_t now)
     if (t->slot) {
         dial_complete(ctx, t->conn);
         *t->slot = (slot_t){ .active = t };
+        manager(ctx)->last_stream_limit = t->limits.max_streams;
     }
     t->phase = READY;
     ctx->monitor.mux_connections++;
@@ -286,7 +288,14 @@ static bool accept_stream(server_context_t *ctx, mux_transport_t *t, const mux_f
 static void drain(server_context_t *ctx, mux_transport_t *t, bool notify)
 {
     if (t->phase != READY) return;
+    slot_t *slot = t->slot;
     release_slot(t);
+    if (slot && ctx->config->mux.min_connections && (!notify || t->pool.last_id == UINT32_MAX)) {
+        /* A peer GOAWAY or exhausted ID space can remove a floor slot.
+         * Rate-limit replacements even when a peer immediately drains. */
+        slot->recover = true;
+        backoff(slot);
+    }
     t->phase = DRAINING;
     t->pool.draining = true;
     t->goaway_pending = notify;
@@ -499,6 +508,53 @@ static bool tls_ready(server_context_t *ctx, connection_t *conn)
     return true;
 }
 
+static unsigned pending_limit(server_context_t *ctx, const mux_transport_t *t)
+{
+    const mux_config_t *cfg = &ctx->config->mux;
+    if (!cfg->min_connections) return cfg->max_streams;
+    if (t->phase == SEND_AUTH || t->phase == WAIT_ACK) return t->limits.max_streams;
+    int last = manager(ctx)->last_stream_limit;
+    return last ? last : cfg->max_streams;
+}
+
+/* Slots only reference the current generation. Use negotiated capacity for
+ * ready transports; pending reservations already occupy their own slots. */
+typedef struct {
+    unsigned active, ready, used, capacity;
+} load_t;
+
+static load_t pool_load(server_context_t *ctx)
+{
+    manager_t *m = manager(ctx);
+    const mux_config_t *cfg = &ctx->config->mux;
+    load_t load = {0};
+    for (int i = 0; i < cfg->max_connections; i++) {
+        mux_transport_t *t = m->slots[i].active;
+        if (!t) continue;
+        load.active++;
+        load.used += t->pool.count;
+        if (t->phase == READY) {
+            load.ready++;
+            load.capacity += t->limits.max_streams;
+        } else {
+            load.capacity += pending_limit(ctx, t);
+        }
+    }
+    return load;
+}
+
+static bool can_shrink(server_context_t *ctx, mux_transport_t *t)
+{
+    int floor = ctx->config->mux.min_connections;
+    if (!floor) return true; /* Server or legacy fixed-size client. */
+    if (!t->slot || t->phase != READY) return false;
+    load_t load = pool_load(ctx);
+    /* Don't count a pending dial as a replacement. Recheck after every
+     * drain so simultaneous expirations cannot retire the floor. */
+    return load.ready == load.active && load.ready > (unsigned)floor &&
+           load.used * 4 <= (load.capacity - t->limits.max_streams) * 3;
+}
+
 static bool maintain(server_context_t *ctx, mux_transport_t *t, int64_t now)
 {
     mux_endpoint_expire(ctx, &t->pool, now);
@@ -509,7 +565,8 @@ static bool maintain(server_context_t *ctx, mux_transport_t *t, int64_t now)
     if (mux_streams_count(t->streams) || t->pool.count) t->idle_since = 0;
     else {
         if (!t->idle_since) t->idle_since = now;
-        if (t->limits.idle_timeout && now - t->idle_since >= t->limits.idle_timeout * 1000) drain(ctx, t, true);
+        if (t->limits.idle_timeout && now - t->idle_since >= t->limits.idle_timeout * 1000 &&
+            can_shrink(ctx, t)) drain(ctx, t, true);
     }
     if ((t->pong_deadline && now >= t->pong_deadline) ||
         (t->write_deadline && now >= t->write_deadline)) return false;
@@ -555,6 +612,7 @@ static void retire(server_context_t *ctx)
         t = next;
     }
     memset(m->slots, 0, sizeof(m->slots));
+    m->last_stream_limit = 0;
 }
 
 bool mux_manager_install(server_context_t *ctx)
@@ -592,10 +650,22 @@ static void fill(server_context_t *ctx, bool recovery)
         !cfg->ssl.verify || !cfg->ssl.verify_hostname || ctx->accept_resume_ms) return;
     manager_t *m = manager(ctx);
     int64_t now = monotonic_ms();
-    for (int i = 0; i < cfg->mux.connections && ctx->running == 1; i++) {
+    const mux_config_t *limits = &cfg->mux;
+    unsigned remaining = limits->max_connections;
+    if (limits->min_connections) {
+        load_t load = pool_load(ctx);
+        unsigned floor = limits->min_connections;
+        /* Only admissions include a prospective stream. A maintenance tick
+         * can replace a lost slot, never start the pool without demand. */
+        unsigned demand = load.used + (recovery ? 0 : 1);
+        if (load.active < floor) remaining = floor - load.active;
+        else if (demand * 4 > load.capacity * 3) remaining = 1;
+        else return;
+    }
+    for (int i = 0; i < limits->max_connections && remaining && ctx->running == 1; i++) {
         /* Allow old streams to drain across reloads, but cap overlap even
          * under repeated GOAWAY or rapid configuration changes. */
-        if (m->count >= MUX_CONNECTIONS_MAX + (unsigned)cfg->mux.connections) break;
+        if (m->count >= MUX_CONNECTIONS_MAX + (unsigned)limits->max_connections) break;
         slot_t *slot = &m->slots[i];
         if (slot->active || (recovery && !slot->recover) || slot->retry_at > now) continue;
         connection_t *conn = connection_new(-1, CONN_TYPE_CLIENT);
@@ -605,6 +675,7 @@ static void fill(server_context_t *ctx, bool recovery)
             backoff(slot);
             break;
         }
+        remaining--;
         slot->active = t;
         t->slot = slot;
         dial_start(ctx, conn, cfg->remote_addr, cfg->remote_port);
@@ -644,7 +715,7 @@ static void connect_stream(server_context_t *ctx, connection_t *local, size_t re
             mux_transport_t *t;
             LIST_FOREACH(t, &manager(ctx)->list, link) {
                 if (t->phase >= READY || t->conn->config != local->config ||
-                    t->pool.count >= (unsigned)local->config->mux.max_streams) continue;
+                    t->pool.count >= pending_limit(ctx, t)) continue;
                 if (!best || t->pool.count < best->pool.count) best = t;
             }
         }
