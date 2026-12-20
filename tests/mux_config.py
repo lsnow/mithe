@@ -1,11 +1,14 @@
 """Reserved mux configuration must not alter standard TCP, UDP or reloads."""
 import json
+import os
 from pathlib import Path
 import signal
 import socket
 import subprocess
 import tempfile
+from unittest.mock import patch
 
+from control import call
 from loopback import BINARY, HOST, certificate, proxy, receive, tunnel, udp_roundtrip, wait_stats
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,10 +71,14 @@ def check_config(work, cert, key):
 
 
 def check_live(work, cert, key):
-    with socket.socket() as target, tempfile.TemporaryFile() as cl, tempfile.TemporaryFile() as sl, \
-            proxy(work, 'server', dict(cert=cert, key=key), mux=dict(enabled=False), stderr=sl) as (server, sp), \
+    # Test-only environment switches must not install a driver in the real binary.
+    path_client, path_server = work / 'client.sock', work / 'server.sock'
+    with patch.dict(os.environ, TEST_MUX_CLIENT='1'), socket.socket() as target, \
+            tempfile.TemporaryFile() as cl, tempfile.TemporaryFile() as sl, \
+            proxy(work, 'server', dict(cert=cert, key=key), control_socket=str(path_server),
+                  mux=dict(enabled=False), stderr=sl) as (server, sp), \
             proxy(work, 'client', dict(cert=cert, sni='localhost'), server, preconnect_size=1,
-                  mux=dict(enabled=False, connections=16), stderr=cl) as (client, cp):
+                  control_socket=str(path_client), mux=dict(enabled=False, connections=16), stderr=cl) as (client, cp):
         target.bind((HOST, 0))
         target.listen()
         target.settimeout(4)
@@ -91,6 +98,8 @@ def check_live(work, cert, key):
                 wait_stats(proc, log, reload_failed=1, reloads=1)
                 peer.sendall(b'back')
                 assert receive(local, 4) == b'back'
+            for control in (path_client, path_server):
+                assert not any(k.startswith('mux_') for k in call(control, b'performance'))
             # The reserved stream limit cannot restrict independent standard connections.
             with tunnel(client, target) as (other, dest):
                 other.sendall(b'next')

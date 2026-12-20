@@ -31,8 +31,5 @@ const char *mux_config_error(const mux_config_t *mux, bool server)
     if (mux->idle_timeout < 0 || mux->idle_timeout > 86400) return "mux.idle_timeout";
     if (mux->keepalive_interval < 0 || mux->keepalive_interval > 3600) return "mux.keepalive_interval";
 
-    /* Never accept a request for multiplexing and silently send standard
-     * traffic. Startup, -t and reload all pass through this gate. */
-    if (mux->enabled) return "mux.enabled (multiplexing is not supported in this build)";
     return NULL;
 }

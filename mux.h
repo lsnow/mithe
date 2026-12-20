@@ -29,7 +29,7 @@ typedef struct {
 } mux_config_t;
 
 mux_config_t mux_config_defaults(bool server);
-/* NULL on success, otherwise a static diagnostic suitable for config_load. */
+/* Validate transport limits only. Public activation policy lives in config.c. */
 const char *mux_config_error(const mux_config_t *mux, bool server);
 
 #endif

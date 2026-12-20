@@ -8,6 +8,11 @@ crypto.c
 epoll_loop.c
 monitor.c
 mux.c
+mux_frame.c
+mux_stream.c
+mux_transport.c
+mux_endpoint.c
+mux_server.c
 log.c
 preconnect.c
 resolver.c

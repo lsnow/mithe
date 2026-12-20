@@ -1,16 +1,18 @@
 """Exercise only the dedicated test-mux-transport executable on loopback."""
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import socket
 import ssl
 import struct
+import subprocess
 import tempfile
 import time
 from unittest.mock import patch
 
-from loopback import HOST, certificate, fd_count, proxy, receive, tunnel, wait_stats
+from loopback import BINARY, HOST, certificate, fd_count, proxy, receive, tunnel, wait_stats
 
 ALPN = 'trojan-mux/1'
 DIGEST = hashlib.sha224(b'loopback').hexdigest().encode()
@@ -58,6 +60,22 @@ def connect(port, proto=ALPN):
             tls.wrap_socket(raw, server_hostname='localhost') as peer:
         assert peer.selected_alpn_protocol() == proto
         yield peer
+
+
+def check_init_rollback():
+    # Fail once during loop initialization and once after it, before loop_run.
+    control = work / 'init.sock'
+    path = work / 'init.json'
+    with listener() as occupied:
+        path.write_text(json.dumps(dict(run_type='client', local_addr=HOST,
+                                        local_port=occupied.getsockname()[1], remote_addr=HOST,
+                                        password=['loopback'], control_socket=str(control), dns_workers=2)))
+        for fault, message in [({'TEST_DNS_FAIL_WORKER': '2'}, b'DNS worker 2/2'),
+                               ({}, b'Failed to create listening socket')]:
+            result = subprocess.run([BINARY, '-c', path], env={**os.environ, **fault},
+                                    capture_output=True, timeout=5)
+            assert result.returncode == 1 and message in result.stderr, result
+            assert b'Sanitizer' not in result.stderr and not control.exists(), result
 
 
 def check_pair():
@@ -222,6 +240,7 @@ if __name__ == '__main__':
         cert, key = certificate(work)
         server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
         client_tls = dict(cert=cert, sni='localhost', alpn=['http/1.1'])
+        check_init_rollback()
         check_pair()
         check_isolation()
         check_server()

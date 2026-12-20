@@ -242,7 +242,11 @@ static int read_mux(sjson_node *obj, config_t *cfg)
         return invalid("unknown mux option");
     }
     const char *error = mux_config_error(&cfg->mux, cfg->run_type == RUN_SERVER);
-    return error ? invalid(error) : 0;
+    if (error) return invalid(error);
+    /* Public configuration stays gated for startup, -t and reload. Internal
+     * stream provisioning validates limits independently of this policy. */
+    if (cfg->mux.enabled) return invalid("mux.enabled (multiplexing is not supported in this build)");
+    return 0;
 }
 
 static int parse_config(sjson_node *root, config_t *cfg)

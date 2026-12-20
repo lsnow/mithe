@@ -10,6 +10,7 @@
 #include <netinet/tcp.h>
 #include <errno.h>
 #include "trojan.h"
+#include "mux_transport.h"
 #include "udp.h"
 
 #define SWEEP_MS 250
@@ -140,7 +141,13 @@ int epoll_loop_init(server_context_t *ctx)
     ctx->listen_fd = -1;
     ctx->connections = NULL;
     ctx->retired = NULL;
+    if (ctx->config->mux.enabled && !mux_manager_install(ctx)) {
+        LOG_ERROR("Cannot initialize mux transport manager");
+        close(ctx->epoll_fd);
+        return -1;
+    }
     if (control_init(ctx) < 0 || resolver_init(ctx) < 0) {
+        mux_manager_uninstall(ctx);
         control_cleanup(ctx);
         close(ctx->epoll_fd);
         return -1;
@@ -465,6 +472,9 @@ int epoll_loop_run(server_context_t *ctx)
 void epoll_loop_cleanup(server_context_t *ctx)
 {
     control_cleanup(ctx);
+    /* Physical transports own their logical endpoints. Tear them down while
+     * epoll, the resolver and the driver callbacks are still available. */
+    mux_manager_uninstall(ctx);
     while (ctx->connections) {
         connection_close(ctx->connections, ctx);
     }

@@ -3,6 +3,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* Only this fixture opts a validated generation into the real loop lifecycle. */
+int __real_config_load(const char *filename, config_t *cfg);
+int __wrap_config_load(const char *filename, config_t *cfg)
+{
+    int rc = __real_config_load(filename, cfg);
+    if (!rc) cfg->mux.enabled = true;
+    return rc;
+}
+
 int __real_epoll_loop_run(server_context_t *ctx);
 static void (*real_tick)(server_context_t *, int64_t);
 static bool exercised, send_limited;
@@ -58,18 +67,16 @@ int __wrap_epoll_loop_run(server_context_t *ctx)
     /* Force real OpenSSL partial writes across the 257-byte DATA frames
      * in the batching test, including a split inside the next header. */
     if (getenv("TEST_MUX_FRAGMENT") && !SSL_CTX_set_max_send_fragment(ctx->ssl_ctx, 517)) abort();
-    if (!mux_manager_install(ctx) || mux_manager_install(ctx)) abort();
+    if (!ctx->driver || mux_manager_install(ctx)) abort();
+    if ((ctx->driver->connect_stream != NULL) != (ctx->config->run_type == RUN_CLIENT)) abort();
     real_tick = ctx->driver->tick;
     ctx->driver->tick = observe;
-    if (getenv("TEST_MUX_CLIENT")) {
-        mux_client_enable(ctx);
-    } else {
+    if (!getenv("TEST_MUX_CLIENT")) {
+        /* Transport-only tests exercise synthetic IDs without SOCKS admission. */
+        ctx->driver->connect_stream = NULL;
         mux_manager_fill(ctx);
         mux_manager_fill(ctx); /* Pending dials must already occupy capacity. */
     }
     if (mux_manager_pick(ctx)) abort();
-    int rc = __real_epoll_loop_run(ctx);
-    mux_manager_uninstall(ctx);
-    if (mux_manager_count(ctx) || mux_manager_pick(ctx)) abort();
-    return rc;
+    return __real_epoll_loop_run(ctx);
 }

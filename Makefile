@@ -57,18 +57,15 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 
 -include $(OBJS:.o=.d) $(OBJDIR)/ctl.d $(OBJDIR)/control_client.d $(OBJDIR)/web.d $(OBJDIR)/web_auth.d
 
--include $(OBJDIR)/mux_frame.d $(OBJDIR)/tests/mux_frame.d
--include $(OBJDIR)/mux_stream.d $(OBJDIR)/tests/mux_stream.d
--include $(OBJDIR)/mux_endpoint.d $(OBJDIR)/mux_server.d $(OBJDIR)/mux_transport.d $(OBJDIR)/tests/mux_transport.d
+-include $(OBJDIR)/tests/mux_frame.d $(OBJDIR)/tests/mux_stream.d $(OBJDIR)/tests/mux_transport.d
 
 -include $(OBJDIR)/tests/mux_profile.d
-MUX_TEST_OBJS = $(addprefix $(OBJDIR)/,mux_frame.o mux_stream.o mux_transport.o mux_endpoint.o mux_server.o)
 $(OBJDIR)/tests/mux_transport.o $(OBJDIR)/tests/mux_profile.o: private CPPFLAGS += -I.
-$(OBJDIR)/test-mux-profile: $(OBJS) $(MUX_TEST_OBJS) $(OBJDIR)/tests/mux_profile.o sources.txt
-	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=epoll_loop_run,--wrap=epoll_wait,--wrap=malloc,--wrap=calloc,--wrap=free,--wrap=send,--wrap=recv,--wrap=SSL_read,--wrap=SSL_write,--wrap=mux_frame_encode $(filter %.o,$^) -o $@ $(LDLIBS)
+$(OBJDIR)/test-mux-profile: $(OBJS) $(OBJDIR)/tests/mux_profile.o sources.txt
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=config_load,--wrap=epoll_loop_run,--wrap=epoll_wait,--wrap=malloc,--wrap=calloc,--wrap=free,--wrap=send,--wrap=recv,--wrap=SSL_read,--wrap=SSL_write,--wrap=mux_frame_encode $(filter %.o,$^) -o $@ $(LDLIBS)
 
-$(OBJDIR)/test-mux-transport: $(OBJS) $(MUX_TEST_OBJS) $(OBJDIR)/tests/mux_transport.o $(OBJDIR)/tests/mock_dns.o sources.txt
-	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=epoll_loop_run,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join $(filter %.o,$^) -o $@ $(LDLIBS)
+$(OBJDIR)/test-mux-transport: $(OBJS) $(OBJDIR)/tests/mux_transport.o $(OBJDIR)/tests/mock_dns.o sources.txt
+	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=config_load,--wrap=epoll_loop_run,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join $(filter %.o,$^) -o $@ $(LDLIBS)
 
 $(OBJDIR)/tests/mux_frame.o $(OBJDIR)/tests/mux_stream.o: private CPPFLAGS += -I.
 $(OBJDIR)/test-mux-stream: $(OBJDIR)/mux.o $(OBJDIR)/mux_frame.o $(OBJDIR)/mux_stream.o $(OBJDIR)/tests/mux_stream.o

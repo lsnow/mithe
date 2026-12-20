@@ -615,12 +615,15 @@ static void retire(server_context_t *ctx)
     m->last_stream_limit = 0;
 }
 
+static void connect_stream(server_context_t *ctx, connection_t *local, size_t request);
+
 bool mux_manager_install(server_context_t *ctx)
 {
-    if (ctx->driver) return false;
+    if (ctx->driver || !ctx->config->mux.enabled) return false;
     manager_t *m = calloc(1, sizeof(*m));
     if (!m) return false;
     m->driver = (transport_driver_t){
+        .connect_stream = ctx->config->run_type == RUN_CLIENT ? connect_stream : NULL,
         .client_tls = client_tls, .tls_ready = tls_ready, .event = event, .tick = tick, .detach = detach,
         .target_failed = mux_server_failed, .retire = retire
     };
@@ -725,11 +728,6 @@ static void connect_stream(server_context_t *ctx, connection_t *local, size_t re
         best->idle_since = 0;
         event(ctx, best->conn, 0);
     }
-}
-
-void mux_client_enable(server_context_t *ctx)
-{
-    if (ctx->driver && ctx->config->run_type == RUN_CLIENT) ctx->driver->connect_stream = connect_stream;
 }
 
 mux_streams_t *mux_transport_streams(mux_transport_t *t)
