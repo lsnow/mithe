@@ -11,14 +11,7 @@ import statistics
 import tempfile
 import time
 
-from loopback import HOST, certificate, fd_count, proxy, receive, tunnel
-
-
-def rss_kib(proc):
-    for line in Path(f'/proc/{proc.pid}/smaps_rollup').read_text().splitlines():
-        if line.startswith('Rss:'):
-            return int(line.split()[1])
-    raise RuntimeError('RSS unavailable')
+from loopback import certificate, fd_count, listener, proxy, roundtrip, rss_kib, tunnel
 
 
 def relay_cpu_ns(processes):
@@ -34,14 +27,6 @@ def record_cpu(stats, key, processes, start, units):
     end = relay_cpu_ns(processes)
     if start and end and all(b > a for a, b in zip(start, end)):
         stats[key] = [round((b - a) / units / 1000, 3) for a, b in zip(start, end)]
-
-
-def roundtrip(pair, payload):
-    source, target = pair
-    source.sendall(payload)
-    target.sendall(receive(target, len(payload)))
-    if receive(source, len(payload)) != payload:
-        raise RuntimeError('echo mismatch')
 
 
 def bulk(pool, source, target, mib):
@@ -134,17 +119,14 @@ def main():
     args = parser.parse_args()
     if min(args.samples, args.mib, args.connections, args.cycles) < 1 or min(args.soak, args.settle) < 0:
         parser.error('counts must be positive and durations must be nonnegative')
-    with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+    with tempfile.TemporaryDirectory() as tmp, listener(timeout=5) as target:
         directory = Path(tmp)
         cert, key = certificate(directory)
-        listener.bind((HOST, 0))
-        listener.listen()
-        listener.settimeout(5)
         binary = Path(args.binary).resolve()
         with proxy(directory, 'server', dict(cert=cert, key=key), binary=binary) as (server, sp):
             with proxy(directory, 'client', dict(cert=cert, sni='localhost'), server, binary=binary) as (client, cp):
                 for cycle in range(1, args.cycles + 1):
-                    result = measure(args, listener, client, (cp, sp))
+                    result = measure(args, target, client, (cp, sp))
                     if args.settle:
                         time.sleep(args.settle)
                     result['cycle'] = cycle

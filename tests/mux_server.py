@@ -11,11 +11,10 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from control import call
-from loopback import (HOST, certificate, check_half_close, endpoint, fd_count,
-                      receive, tunnel, udp_roundtrip, wait_stats)
-from mux_client import OPEN, OK, ERROR, DATA, FIN, RESET, frame, read, reply, request
-from mux_transport import ALPN, DIGEST, eof, listener, proxy, settings
+from loopback import (HOST, certificate, check_half_close, endpoint, fd_count, listener,
+                      receive, tunnel, udp_roundtrip, wait_fds, wait_stats)
+from mux_client import OPEN, OK, ERROR, DATA, FIN, RESET, read, reply, request
+from mux_transport import ALPN, DIGEST, eof, frame, proxy, settings, wait_mux
 
 
 @contextmanager
@@ -25,10 +24,7 @@ def server(**options):
         baseline = fd_count(proc)
         yield port, proc, log
         wait_stats(proc, log, active=0, dial_active=0, dns_waiters=0, fallbacks=0)
-        deadline = time.monotonic() + 3
-        while fd_count(proc) != baseline:
-            assert time.monotonic() < deadline, (baseline, fd_count(proc))
-            time.sleep(.02)
+        wait_fds(proc, baseline)
 
 
 @contextmanager
@@ -151,16 +147,7 @@ def check_dns_cancel():
 
 
 def check_metrics(path, connections, streams, peak, opened, failed):
-    expected = dict(mux_connections=connections, mux_streams=streams, mux_streams_peak=peak,
-                    mux_streams_opened=opened, mux_streams_failed=failed)
-    deadline = time.monotonic() + 3
-    while True:
-        values = call(path, b'performance')
-        actual = {k: v for k, v in values.items() if k.startswith('mux_')}
-        if actual == expected:
-            return
-        assert time.monotonic() < deadline, (expected, actual)
-        time.sleep(.02)
+    wait_mux(path, connections, streams, opened, peak=peak, failed=failed, timeout=3)
 
 
 def check_limits():
@@ -325,7 +312,7 @@ def check_pair():
         wait_stats(cp, cl, tls_ok=2, active=0)
 
 
-with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIENT='1', TEST_DNS_LOG=tmp + '/dns'):
+with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_DNS_LOG=tmp + '/dns'):
     work = Path(tmp)
     cert, key = certificate(work)
     server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])

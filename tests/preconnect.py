@@ -1,5 +1,4 @@
 """Real TCP/TLS preconnect checks on loopback only."""
-import hashlib
 import json
 from pathlib import Path
 import select
@@ -9,15 +8,8 @@ import ssl
 import tempfile
 
 from interop import check_udp
-from loopback import HOST, certificate, check_half_close, endpoint, proxy, receive, request, tunnel, wait_stats
-
-
-def listener():
-    sock = socket.socket()
-    sock.bind((HOST, 0))
-    sock.listen()
-    sock.settimeout(4)
-    return sock
+from loopback import (HOST, certificate, check_half_close, listener, proxy,
+                      receive, request, trojan_header, tunnel, wait_stats)
 
 
 def accept_tls(server, context):
@@ -27,7 +19,7 @@ def accept_tls(server, context):
 
 
 def check_wire(work, tls, context):
-    header = hashlib.sha224(b'loopback').hexdigest().encode() + b'\r\n\x01' + endpoint(HOST, 80) + b'\r\n'
+    header = trojan_header(1, 80)
     with listener() as server, tempfile.TemporaryFile() as log, \
             proxy(work, 'client', tls, server.getsockname()[1], preconnect_size=1, stderr=log) as (client, proc):
         # Do not finish the speculative handshake yet. A normal request must not wait for it.

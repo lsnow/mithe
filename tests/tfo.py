@@ -1,5 +1,4 @@
 """Loopback Fast Open tests. No sysctl changes or packet-capture privileges."""
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ import tempfile
 import time
 
 from interop import check_tcp, check_udp
-from loopback import BINARY, HOST, certificate, endpoint, proxy, receive, request, wait_stats
+from loopback import BINARY, DIGEST, HOST, certificate, listener, proxy, receive, request, trojan_header, wait_stats
 
 MOCK = Path(sys.argv[2]).resolve()
 REQUIRE_SYN_DATA = '--require-syn-data' in sys.argv[3:]
@@ -24,8 +23,7 @@ def check_wire(work, cert, key, mode):
         os.environ['TEST_TFO'] = mode
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(cert, key)
-    auth = hashlib.sha224(b'loopback').hexdigest().encode()
-    header = auth + b'\r\n\x01' + endpoint(HOST, 80) + b'\r\n'
+    header = trojan_header(1, 80)
     early = b'only-after-verified-handshake'
     with socket.socket() as listener, tempfile.TemporaryFile() as log:
         listener.bind((HOST, 0))
@@ -54,7 +52,7 @@ def check_wire(work, cert, key, mode):
                         assert record[0] == 22 and record[5] == 1  # Handshake, ClientHello
                         assert len(record) == 5 + int.from_bytes(record[3:5], 'big')
                         assert len(record) == 9 + int.from_bytes(record[6:9], 'big')
-                        assert auth not in record and early not in record
+                        assert DIGEST not in record and early not in record
                         assert not select.select([sock], [], [], 0)[0]
                         with ctx.wrap_socket(raw, server_side=True) as stream:
                             assert receive(sock, 10)[:2] == b'\x05\x00'
@@ -78,14 +76,11 @@ def check_proxy(work, cert, key, mock):
     if mock:
         os.environ['TEST_TFO'] = 'unsupported'
     binary = MOCK if mock else BINARY
-    with socket.socket() as target, tempfile.TemporaryFile() as sl, tempfile.TemporaryFile() as cl, \
+    with listener() as target, tempfile.TemporaryFile() as sl, tempfile.TemporaryFile() as cl, \
             proxy(work, 'server', dict(cert=cert, key=key, session_ticket=True),
                   tcp=TCP, binary=binary, stderr=sl) as (server, sp), \
             proxy(work, 'client', dict(cert=cert, sni='localhost', session_ticket=True), server,
                   tcp=TCP, preconnect_size=2, binary=binary, stderr=cl) as (client, cp):
-        target.bind((HOST, 0))
-        target.listen()
-        target.settimeout(4)
         wait_stats(cp, cl, preconnect_ready=2)
         check_tcp(client, target)
         check_udp(client)

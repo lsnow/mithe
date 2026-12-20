@@ -6,7 +6,7 @@ import socket
 import tempfile
 
 from control import call
-from loopback import HOST, associate, certificate, endpoint, proxy, receive, tunnel, wait_stats
+from loopback import HOST, associate, certificate, endpoint, listener, proxy, receive, tunnel, wait_stats
 
 
 def check_tcp(port, target):
@@ -45,12 +45,7 @@ def run(directory, local, reference):
     cert, key = certificate(directory)
     server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])
     client_tls = dict(cert=cert, verify=True, verify_hostname=True, sni='localhost', alpn=['http/1.1'])
-    with socket.socket() as target, socket.socket() as fallback:
-        target.bind((HOST, 0))
-        target.listen()
-        target.settimeout(5)
-        fallback.bind((HOST, 0))
-        fallback.listen()
+    with listener(timeout=5) as target, listener() as fallback:
         for name, client_bin, server_bin in [('C client -> reference server', local, reference),
                                              ('reference client -> C server', reference, local)]:
             with proxy(directory, 'server', server_tls, fallback.getsockname()[1],

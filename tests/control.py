@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-from loopback import (BINARY, HOST, associate, certificate, fd_count, proxy, read_stats,
+from loopback import (BINARY, HOST, associate, certificate, counters, fd_count, listener, proxy,
                       receive, request, tunnel, wait_stats)
 
 
@@ -54,7 +54,7 @@ def check(work):
     assert not list(unsafe.iterdir())
     cert, key = certificate(work)
     passwords = ['local-test-secret']
-    with socket.socket() as target, tempfile.TemporaryFile() as log, \
+    with listener() as target, tempfile.TemporaryFile() as log, \
             proxy(work, 'server', dict(cert=cert, key=key), passwords=passwords,
                   control_socket=str(server_path)) as (server, sp), \
             proxy(work, 'client', dict(cert=cert, sni='localhost'), server, passwords=passwords,
@@ -80,16 +80,12 @@ def check(work):
             call(client_path, cmd, 'unknown_command')
         for cmd in [b'reload\0ignored', b'x' * 1024]:
             call(client_path, cmd, 'bad_request')
-        target.bind((HOST, 0))
-        target.listen()
-        target.settimeout(4)
         with tunnel(client, target, host='localhost') as (a, b):
             a.sendall(b'hello')
             assert receive(b, 5) == b'hello'
             data = call(client_path, b'stats')
             assert data['active'] == 1 and data['tcp_up'] == 5 and data['reloads'] == 0, data
-            line = next(s for s in read_stats(cp, log).splitlines() if s.startswith(b'stats '))
-            assert set(data) == {p.split('=')[0] for p in line.decode().split()[1:]}
+            assert data.keys() == counters(cp, log).keys()
             time.sleep(1.05)
             for path in (client_path, server_path):
                 r = call(path, b'resources')
@@ -156,13 +152,10 @@ def check(work):
 def check_monitor(work):
     cert, key = certificate(work)
     path = work / 'metrics.sock'
-    with socket.socket() as target, tempfile.TemporaryFile() as log, \
+    with listener() as target, tempfile.TemporaryFile() as log, \
             proxy(work, 'server', dict(cert=cert, key=key, session_ticket=True)) as (server, _), \
             proxy(work, 'client', dict(cert=cert, sni='localhost', session_ticket=True), server,
                   control_socket=str(path), preconnect_size=1, preconnect_timeout=30, stderr=log) as (client, proc):
-        target.bind((HOST, 0))
-        target.listen()
-        target.settimeout(4)
         wait_stats(proc, log, preconnect_ready=1)
         first = call(path, b'resources')
         with tunnel(client, target) as (a, b):

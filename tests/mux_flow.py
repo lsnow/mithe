@@ -11,16 +11,12 @@ import tempfile
 from unittest.mock import patch
 
 import mux_client as fixture
-from loopback import HOST, receive, tunnel, wait_stats
-from mux_client import (OPEN, OK, DATA, FIN, RESET, UPDATE, TARGET, accept, client, frame,
+from loopback import HOST, listener, receive, tunnel, wait_stats
+from mux_client import (OPEN, OK, DATA, FIN, RESET, UPDATE, TARGET, accept, client,
                         read, reply, request, update)
-from mux_transport import ALPN, DIGEST, eof, listener, proxy, settings
+from mux_transport import ALPN, DIGEST, eof, frame, proxy, quiet, settings
 
 WINDOW = 16384
-
-
-def quiet(peer):
-    assert not peer.pending() and not select.select([peer], [], [], .08)[0]
 
 
 def payload(peer, sid, expected):
@@ -417,7 +413,7 @@ def check_budget():
         assert receive(offer(), 11) == policy
 
 
-with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIENT='1'):
+with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     cert, key = fixture.setup(tmp)
     server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])

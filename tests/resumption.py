@@ -1,6 +1,5 @@
 """Check TLS handshakes on new loopback sockets, not just cache insertion."""
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 from pathlib import Path
 import signal
 import socket
@@ -8,12 +7,8 @@ import ssl
 import tempfile
 import time
 
-from loopback import HOST, associate, certificate, endpoint, proxy, read_stats, receive, request, tunnel
-
-
-def counters(proc, log):
-    line = next(s for s in read_stats(proc, log).splitlines() if s.startswith(b'stats '))
-    return dict((k, int(v)) for k, v in (p.split('=') for p in line.decode().split()[1:]))
+from loopback import (HOST, associate, certificate, counters, endpoint, listener as listen,
+                      proxy, receive, request, trojan_header, tunnel)
 
 
 def reload_proxy(proc, log):
@@ -30,11 +25,8 @@ def check_tls12(work, cert, key, tickets):
     ctx.load_cert_chain(cert, key)
     if not tickets:
         ctx.options |= ssl.OP_NO_TICKET
-    header = hashlib.sha224(b'loopback').hexdigest().encode() + b'\r\n\x01' + endpoint(HOST, 80) + b'\r\n'
-    with socket.socket() as listener, tempfile.TemporaryFile() as log:
-        listener.bind((HOST, 0))
-        listener.listen()
-        listener.settimeout(4)
+    header = trojan_header(1, 80)
+    with listen() as listener, tempfile.TemporaryFile() as log:
         tls = dict(cert=cert, sni='localhost', session_ticket=tickets)
         with proxy(work, 'client', tls, listener.getsockname()[1], stderr=log) as (client, cp):
             for reused in [False, True, True]:
@@ -131,10 +123,7 @@ def check_tls13(work, cert, key, target, client_opts, server_opts, expected):
         # Concurrent full handshakes produce more tickets than the bounded cache.
         reload_proxy(cp, clog)
         def concurrent_exchange():
-            with socket.socket() as listener:
-                listener.bind((HOST, 0))
-                listener.listen()
-                listener.settimeout(4)
+            with listen() as listener:
                 exchange(listener)
 
         with ThreadPoolExecutor(max_workers=12) as pool:
@@ -146,12 +135,9 @@ def check_tls13(work, cert, key, target, client_opts, server_opts, expected):
         assert counters(cp, clog)['tls_resumed'] == before + 1
 
 
-with tempfile.TemporaryDirectory() as tmp, socket.socket() as target:
+with tempfile.TemporaryDirectory() as tmp, listen() as target:
     work = Path(tmp)
     cert, key = certificate(work)
-    target.bind((HOST, 0))
-    target.listen()
-    target.settimeout(4)
     for tickets in [False, True]:
         check_tls12(work, cert, key, tickets)
         check_server_tls12(work, cert, key, tickets)

@@ -1,4 +1,6 @@
-"""Exercise public mux configuration and ALPN on the unwrapped executable."""
+"""Public mux configuration, ALPN and shared listener on the production binary."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -7,12 +9,12 @@ import socket
 import ssl
 import subprocess
 import tempfile
-from unittest.mock import patch
 
 from control import call
-from loopback import BINARY, HOST, certificate, endpoint, proxy, receive, tunnel, udp_roundtrip, wait_stats
+from loopback import (BINARY, HOST, certificate, check_half_close, endpoint, fd_count, listener,
+                      proxy, receive, roundtrip, run_case, tunnel, udp_roundtrip, wait_fds, wait_stats)
 from mux_client import request, reply
-from mux_transport import ALPN, listener, settings
+from mux_transport import ALPN, eof, settings, wait_mux
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,17 +87,12 @@ def check_config(work, cert, key):
 
 
 def check_live(work, cert, key):
-    # Test-only environment switches must not install a driver in the real binary.
     path_client, path_server = work / 'client.sock', work / 'server.sock'
-    with patch.dict(os.environ, TEST_MUX_CLIENT='1'), socket.socket() as target, \
-            tempfile.TemporaryFile() as cl, tempfile.TemporaryFile() as sl, \
+    with listener() as target, tempfile.TemporaryFile() as cl, tempfile.TemporaryFile() as sl, \
             proxy(work, 'server', dict(cert=cert, key=key), control_socket=str(path_server),
                   mux=dict(enabled=False), stderr=sl) as (server, sp), \
             proxy(work, 'client', dict(cert=cert, sni='localhost'), server, preconnect_size=1,
                   control_socket=str(path_client), mux=dict(enabled=False, connections=16), stderr=cl) as (client, cp):
-        target.bind((HOST, 0))
-        target.listen()
-        target.settimeout(4)
         wait_stats(cp, cl, preconnect_ready=1, dial_started=1)
         with tunnel(client, target) as (local, peer):
             wait_stats(cp, cl, preconnect_hits=1)
@@ -185,12 +182,116 @@ def check_no_downgrade(work, cert, key, enabled):
             assert b'refusing protocol downgrade' in os.pread(cl.fileno(), 32768, 0)
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    work = Path(tmp)
+def check_activation():
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        cert, key = certificate(work)
+        check_config(work, cert, key)
+        check_live(work, cert, key)
+        check_enabled(work, cert, key)
+        check_negotiation(work, cert, key)
+        for enabled in (False, True):
+            check_no_downgrade(work, cert, key, enabled)
+
+
+def exercise(pairs):
+    # Distinct payloads and concurrent replies detect cross-delivery even when
+    # two different mux transports both start their stream IDs at one.
+    with ThreadPoolExecutor(len(pairs)) as pool:
+        jobs = [pool.submit(roundtrip, pair, bytes([i]) + os.urandom(65536))
+                for i, pair in enumerate(pairs)]
+        for job in jobs:
+            job.result()
+
+
+def route(port, cert, protocol, backend):
+    context = ssl.create_default_context(cafile=cert)
+    if protocol:
+        context.set_alpn_protocols([protocol])
+    with socket.create_connection((HOST, port), timeout=4) as raw, \
+            context.wrap_socket(raw, server_hostname='localhost') as peer:
+        assert peer.selected_alpn_protocol() == protocol
+        if protocol == ALPN:
+            # Bad mux authentication must not be forwarded to either fallback.
+            assert receive(peer, 11) == settings()
+            peer.sendall(settings() + b'0' * 56)
+            eof(peer)
+            return
+        request = b'GET / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: loopback\r\nConnection: close\r\n\r\n'
+        peer.sendall(request)
+        with backend.accept()[0] as dest:
+            dest.settimeout(4)
+            assert receive(dest, len(request)) == request
+            response = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
+            dest.sendall(response)
+            assert receive(peer, len(response)) == response
+
+
+def shared_listener(work):
     cert, key = certificate(work)
-    check_config(work, cert, key)
-    check_live(work, cert, key)
-    check_enabled(work, cert, key)
-    check_negotiation(work, cert, key)
-    for enabled in (False, True):
-        check_no_downgrade(work, cert, key, enabled)
+    control = work / 'server.sock'
+    plain, pooled_dir, mux_a, mux_b = (work / name for name in ('plain', 'pooled', 'mux-a', 'mux-b'))
+    for directory in (plain, pooled_dir, mux_a, mux_b):
+        directory.mkdir()
+    tls = dict(cert=cert, sni='localhost')
+    mux = dict(enabled=True, connections=1)
+    with ExitStack() as resources:
+        target, default, override = [resources.enter_context(listener()) for _ in range(3)]
+        sl, cl, cl_pre = [resources.enter_context(tempfile.TemporaryFile()) for _ in range(3)]
+        policy = dict(cert=cert, key=key, alpn=['http/1.1'],
+                      alpn_port_override={'http/1.1': override.getsockname()[1]})
+        port, server = resources.enter_context(proxy(work, 'server', policy, default.getsockname()[1],
+            mux=dict(enabled=True), passwords=['standard', 'shared'], control_socket=str(control), stderr=sl))
+        wait_stats(server, sl, active=0)
+        baseline = fd_count(server)
+        with proxy(plain, 'client', tls, port, passwords=['standard']) as (standard, _), \
+                tunnel(standard, target) as ordinary:
+            with proxy(mux_a, 'client', dict(tls, alpn=['http/1.1']), port, passwords=['shared'],
+                       mux=mux, preconnect_size=1, preconnect_timeout=60, stderr=cl) as (first, client), \
+                    tunnel(first, target) as a, tunnel(first, target) as b:
+                wait_stats(client, cl, preconnect_ready=1, preconnect_hits=0)
+                # A standard client using the same HTTP ALPN as the fallback
+                # still gets normal authenticated forwarding and preconnection reuse.
+                with proxy(pooled_dir, 'client', dict(tls, alpn=['http/1.1']), port, passwords=['standard'],
+                           preconnect_size=1, preconnect_timeout=60, stderr=cl_pre) as (pre, pre_client):
+                    wait_stats(pre_client, cl_pre, preconnect_ready=1)
+                    with tunnel(pre, target) as pooled:
+                        exercise([ordinary, pooled, a, b])
+                        wait_stats(pre_client, cl_pre, preconnect_hits=1)
+                with proxy(mux_b, 'client', tls, port, passwords=['shared'], mux=mux) as (second, _), \
+                        tunnel(second, target) as c:
+                    wait_mux(control, 2, 3, 3)
+                    exercise([ordinary, a, b, c])
+                    udp_roundtrip(standard, HOST, socket.AF_INET)
+                    udp_roundtrip(first, HOST, socket.AF_INET)
+                    wait_stats(client, cl, preconnect_hits=1, preconnect_ready=1)
+                    route(port, cert, None, default)
+                    route(port, cert, 'http/1.1', override)
+                    route(port, cert, ALPN, None)
+                    wait_stats(server, sl, fallbacks=2, udp=0)
+                    wait_mux(control, 2, 3, 3)
+                    exercise([ordinary, a, b, c])
+                wait_mux(control, 1, 2, 3)
+                # Reload just the shared listener. Old streams must drain in
+                # place while both protocols admit new work on the same port.
+                server.send_signal(signal.SIGHUP)
+                wait_stats(server, sl, reloads=1)
+                exercise([ordinary, a, b])
+                with tunnel(first, target) as fresh, tunnel(standard, target) as plain_new:
+                    wait_mux(control, 2, 3, 4)
+                    exercise([ordinary, a, b, fresh, plain_new])
+                check_half_close(standard, target)
+            wait_mux(control, 0, 0, 4)
+            roundtrip(ordinary, b'standard survives mux teardown')
+        wait_stats(server, sl, active=0, udp=0, fallbacks=2, dial_active=0)
+        wait_fds(server, baseline)
+
+
+def check_coexist():
+    with tempfile.TemporaryDirectory() as tmp:
+        shared_listener(Path(tmp))
+    print('Shared listener: standard TCP, mux, UDP, preconnect, fallback, reload and cleanup OK')
+
+
+if __name__ == '__main__':
+    run_case(config=check_activation, coexist=check_coexist)

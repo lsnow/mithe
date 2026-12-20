@@ -8,18 +8,12 @@ import socket
 import ssl
 import struct
 import tempfile
-import time
-from unittest.mock import patch
 
-from loopback import HOST, certificate, endpoint, fd_count, receive, wait_stats, udp_roundtrip
-from mux_transport import ALPN, DIGEST, listener, proxy, settings, eof
+from loopback import HOST, certificate, endpoint, fd_count, listener, receive, udp_roundtrip, wait_fds, wait_stats
+from mux_transport import ALPN, DIGEST, eof, frame, proxy, settings
 
 OPEN, OK, ERROR, DATA, FIN, RESET, UPDATE = range(1, 8)
 TARGET = endpoint('localhost', 8080)
-
-
-def frame(kind, sid, data=b''):
-    return struct.pack('!BBHI', 1, kind, len(data), sid) + data
 
 
 def update(sid, delta):
@@ -57,10 +51,7 @@ def client(connections=1, limit=4, windows=None, **options):
         baseline = fd_count(proc)
         yield port, srv
         wait_stats(proc, log, active=0, dial_active=0)
-        deadline = time.monotonic() + 3
-        while fd_count(proc) != baseline:
-            assert time.monotonic() < deadline, (baseline, fd_count(proc))
-            time.sleep(.02)
+        wait_fds(proc, baseline)
 
 
 @contextmanager
@@ -274,5 +265,5 @@ def main(tmp):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIENT='1'):
+    with tempfile.TemporaryDirectory() as tmp:
         main(tmp)

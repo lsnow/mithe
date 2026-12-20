@@ -14,10 +14,8 @@ import socket
 import tempfile
 import time
 
-from benchmark import roundtrip, rss_kib
 from control import call
-from loopback import certificate, fd_count, proxy, tunnel, wait_stats
-from mux_transport import listener
+from loopback import certificate, fd_count, listener, proxy, roundtrip, rss_kib, tunnel, wait_stats
 
 
 def snapshot(peers, paths, opened, streams, physical):

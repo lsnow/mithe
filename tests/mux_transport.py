@@ -1,6 +1,5 @@
 """Exercise only the dedicated test-mux-transport executable on loopback."""
-from contextlib import contextmanager
-import hashlib
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -12,10 +11,11 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from loopback import BINARY, HOST, certificate, fd_count, proxy as standard_proxy, receive, tunnel, wait_stats
+from control import call
+from loopback import (BINARY, DIGEST, HOST, certificate, expect_quiet, fd_count, listener,
+                      proxy as standard_proxy, receive, request, roundtrip, tunnel, wait_stats)
 
 ALPN = 'mux/1'
-DIGEST = hashlib.sha224(b'loopback').hexdigest().encode()
 
 
 def proxy(*args, mux=None, **kwargs):
@@ -26,8 +26,13 @@ def settings(version=1, streams=128, window=65536, total=1048576):
     return struct.pack('!BHII', version, streams, window, total)
 
 
-def frame(kind, payload):
-    return struct.pack('!BBHI', 1, kind, len(payload), 0) + payload
+def frame(kind, sid, data=b''):
+    return struct.pack('!BBHI', 1, kind, len(data), sid) + data
+
+
+def quiet(peer):
+    assert not peer.pending()
+    expect_quiet(peer)
 
 
 def wait_log(log, marker):
@@ -47,13 +52,21 @@ def eof(sock):
         pass
 
 
-@contextmanager
-def listener():
-    with socket.socket() as s:
-        s.bind((HOST, 0))
-        s.listen()
-        s.settimeout(4)
-        yield s
+def wait_mux(path, connections, streams, opened, *, failed=0, peak=None, timeout=4):
+    expected = dict(mux_connections=connections, mux_streams=streams,
+                    mux_streams_opened=opened, mux_streams_failed=failed)
+    if peak is not None:
+        expected['mux_streams_peak'] = peak
+    deadline = time.monotonic() + timeout
+    while True:
+        stats = call(path, b'performance')
+        actual = {k: v for k, v in stats.items() if k.startswith('mux_')}
+        if peak is None:
+            actual.pop('mux_streams_peak', None)
+        if actual == expected:
+            return
+        assert time.monotonic() < deadline, (expected, actual)
+        time.sleep(.02)
 
 
 @contextmanager
@@ -84,8 +97,8 @@ def check_init_rollback():
 
 
 def check_pair():
-    with tempfile.TemporaryFile() as sl, tempfile.TemporaryFile() as cl, \
-            patch.dict(os.environ, TEST_MUX_ADMISSION='1', TEST_DIAL_STALL='v6', TEST_DIAL_DEFER='1',
+    with listener() as target, tempfile.TemporaryFile() as sl, tempfile.TemporaryFile() as cl, \
+            patch.dict(os.environ, TEST_DIAL_STALL='v6', TEST_DIAL_DEFER='1',
                        TEST_DNS_LOG=str(work / 'queries')), \
             proxy(work, 'server', server_tls, passwords=['other', 'loopback'], stderr=sl,
                   mux=dict(max_streams=2, keepalive_interval=1)) as (port, sp):
@@ -93,9 +106,19 @@ def check_pair():
         baseline = fd_count(sp)
         with proxy(work, 'client', client_tls, port, upstream='dual.test', stderr=cl,
                    tcp=dict(happy_eyeballs_delay=30, fast_open=True), mux=dict(connections=2, max_streams=3,
-                   keepalive_interval=1)) as (_, cp):
-            wait_log(cl, b'admission OK')
-            wait_log(sl, b'physical=2 ready=2')
+                   keepalive_interval=1)) as (client, cp):
+            wait_stats(cp, cl, dial_started=0)
+            # Two transports, each limited to two streams by the server.
+            with ExitStack() as stack:
+                pairs = [stack.enter_context(tunnel(client, target)) for _ in range(4)]
+                wait_log(sl, b'physical=2 ready=2')
+                with socket.create_connection((HOST, client), timeout=4) as extra:
+                    request(extra, target.getsockname()[1])
+                    assert receive(extra, 10)[:2] == b'\x05\x01'
+                    eof(extra)
+                for i, pair in enumerate(pairs):
+                    roundtrip(pair, bytes([i]))
+                wait_stats(sp, sl, dial_started=4, fallbacks=0)
             wait_stats(cp, cl, dns_queries=1, dial_started=2, dial_active=0, connect_parallel=2,
                        connect_cancelled=2, tfo_attempts=4, tls_ok=2, preconnect_ready=0, preconnect_pending=0)
             time.sleep(2.65)  # Both peers must answer probes, not just pass the initial handshake.
@@ -103,23 +126,6 @@ def check_pair():
             wait_stats(cp, cl, dial_started=2, dial_active=0, tls_ok=2)
         wait_stats(sp, sl, active=0)
         assert fd_count(sp) == baseline
-
-
-def check_isolation():
-    with tempfile.TemporaryFile() as sl, tempfile.TemporaryFile() as cl, listener() as target, \
-            proxy(work, 'server', server_tls, stderr=sl) as (server, sp), \
-            proxy(work, 'client', client_tls, server, stderr=cl, preconnect_size=1,
-                  mux=dict(connections=1)) as (client, cp):
-        wait_log(cl, b'physical=1 ready=1')
-        wait_stats(cp, cl, tls_ok=2, preconnect_ready=1, dial_active=0)
-        with tunnel(client, target) as (local, remote):
-            local.sendall(b'standard')
-            assert receive(remote, 8) == b'standard'
-            remote.sendall(b'ok')
-            assert receive(local, 2) == b'ok'
-            wait_stats(cp, cl, preconnect_hits=1, preconnect_ready=1, tls_ok=3)
-            wait_stats(sp, sl, active=3, fallbacks=0)
-            assert b'physical=0 ready=0' not in os.pread(cl.fileno(), 32768, 0).split(b'physical=1 ready=1')[-1]
 
 
 def check_server():
@@ -153,13 +159,13 @@ def check_server():
                 peer.sendall(auth[i:i + 8])
             # The final auth fragment shares a record with more than one event budget of requests.
             tokens = [i.to_bytes(8, 'big') for i in range(150)]
-            peer.sendall(auth[64:] + b''.join(frame(8, t) for t in tokens))
+            peer.sendall(auth[64:] + b''.join(frame(8, 0, t) for t in tokens))
             assert receive(peer, 11) == policy
             for token in tokens:
-                assert receive(peer, 16) == frame(9, token)
-            peer.sendall(frame(10, bytes(4)))
+                assert receive(peer, 16) == frame(9, 0, token)
+            peer.sendall(frame(10, 0, bytes(4)))
             eof(peer)
-        for bad in (frame(9, bytes(8)), frame(8, b'bad'), b'\x01\x04\x00\x01\x00\x00\x00\x01x'):
+        for bad in (frame(9, 0, bytes(8)), frame(8, 0, b'bad'), b'\x01\x04\x00\x01\x00\x00\x00\x01x'):
             with connect(port) as peer:
                 assert receive(peer, 11) == settings()
                 peer.sendall(settings() + DIGEST)
@@ -182,16 +188,16 @@ def check_heartbeat():
             start = time.monotonic()
             for peer in (idle, silent, wrong):
                 ping = receive(peer, 16)
-                assert ping[:8] == frame(8, bytes(8))[:8]
+                assert ping[:8] == frame(8, 0, bytes(8))[:8]
                 if peer is idle:
-                    peer.sendall(frame(9, ping[8:]))
+                    peer.sendall(frame(9, 0, ping[8:]))
                 elif peer is wrong:
-                    peer.sendall(frame(9, bytes(x ^ 1 for x in ping[8:])))
+                    peer.sendall(frame(9, 0, bytes(x ^ 1 for x in ping[8:])))
             eof(wrong)
             ping = receive(idle, 16)
-            idle.sendall(frame(9, ping[8:]))
+            idle.sendall(frame(9, 0, ping[8:]))
             eof(silent)
-            assert receive(idle, 12) == frame(10, bytes(4))
+            assert receive(idle, 12) == frame(10, 0, bytes(4))
             eof(idle)  # Probes do not extend the no-stream lifetime.
             assert 2.8 < time.monotonic() - start < 4.5
         wait_stats(proc, log, active=0, fallbacks=0)
@@ -211,7 +217,10 @@ def check_client():
                 proxy(work, 'client', tls, srv.getsockname()[1], stderr=log,
                       handshake_timeout=5 if mode == 'dial_timeout' else 1,
                       dial_timeout=1 if mode == 'dial_timeout' else 10,
-                      mux=dict(connections=1, max_streams=5)) as (_, proc), srv.accept()[0] as raw:
+                      mux=dict(connections=1, max_streams=5)) as (port, proc), \
+                socket.create_connection((HOST, port), timeout=5) as local, ExitStack() as stack:
+            request(local, 80)
+            raw = stack.enter_context(srv.accept()[0])
             raw.settimeout(4)
             if mode in ('untrusted', 'hostname'):
                 try:
@@ -229,8 +238,13 @@ def check_client():
                         assert receive(peer, 67) == settings(streams=5) + DIGEST
                         peer.sendall(settings(streams=6))
                     eof(peer)
-            wait_log(log, b'physical=0 ready=0')
-            wait_stats(proc, log, dial_started=1, dial_active=0, dial_timeouts=int(mode == 'dial_timeout'))
+            # The pending SOCKS stream and its transport share the dial deadline.
+            # Either may expire first; both must reject the request.
+            allowed = (1, 6) if mode == 'dial_timeout' else (1,)
+            response = receive(local, 10)
+            assert response[0] == 5 and response[1] in allowed, (mode, response)
+            eof(local)
+            wait_stats(proc, log, active=0, dial_started=1, dial_active=0, dial_timeouts=int(mode == 'dial_timeout'))
             assert b'ready=1' not in os.pread(log.fileno(), 32768, 0)
 
 
@@ -242,7 +256,6 @@ if __name__ == '__main__':
         client_tls = dict(cert=cert, sni='localhost', alpn=['http/1.1'])
         check_init_rollback()
         check_pair()
-        check_isolation()
         check_server()
         check_heartbeat()
         check_client()

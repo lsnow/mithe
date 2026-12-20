@@ -70,25 +70,19 @@ if get_option('web')
         pie : true, c_args : c_args, link_args : link_args,
         dependencies : [dependency('libmicrohttpd', version : '>=0.9.71'), dependency('libcrypto'), threads_dep],
         install : true)
-    test('Local WebUI', python, args : ['-B', files('tests/web.py')[0], trojan_exe, web_exe])
+    test('Local WebUI', python, args : ['-B', files('tests/web.py')[0], trojan_exe, 'bridge', web_exe])
     test('WebUI one-time login and managed launch', python,
-        args : ['-B', files('tests/web_login.py')[0], trojan_exe, web_exe])
+        args : ['-B', files('tests/web.py')[0], trojan_exe, 'login', web_exe])
 endif
 if python.found() and find_program('openssl', required : false).found()
     test('Config, TLS and resource limits', python,
         args : ['-B', files('tests/security.py')[0], trojan_exe])
     test('Mux activation, ALPN and standard traffic isolation', python,
-        args : ['-B', files('tests/mux_config.py')[0], trojan_exe])
+        args : ['-B', files('tests/mux_config.py')[0], trojan_exe, 'config'])
     test('Standard TCP, UDP and mux on one listener', python,
-        args : ['-B', files('tests/mux_coexist.py')[0], trojan_exe], timeout : 60)
+        args : ['-B', files('tests/mux_config.py')[0], trojan_exe, 'coexist'], timeout : 60)
     test('Mux outages, sibling isolation and heartbeat recovery', python,
-        args : ['-B', files('tests/mux_outage.py')[0], trojan_exe], timeout : 60)
-    executable('test-mux-profile', 'tests/mux_profile.c',
-        objects : trojan_exe.extract_all_objects(recursive : true),
-        include_directories : inc_dirs, pie : true, c_args : c_args,
-        link_args : link_args + ['-Wl,--wrap=epoll_loop_run,--wrap=epoll_wait,--wrap=malloc,--wrap=calloc,--wrap=free',
-                                '-Wl,--wrap=send,--wrap=recv,--wrap=SSL_read,--wrap=SSL_write,--wrap=mux_frame_encode'],
-        dependencies : [openssl_dep, threads_dep], build_by_default : false)
+        args : ['-B', files('tests/mux_recovery.py')[0], trojan_exe, 'outage'], timeout : 60)
     mux_transport_test = executable('test-mux-transport',
         'tests/mux_transport.c', 'tests/mock_dns.c', objects : trojan_exe.extract_all_objects(recursive : true),
         include_directories : inc_dirs, pie : true, c_args : c_args,
@@ -97,18 +91,18 @@ if python.found() and find_program('openssl', required : false).found()
     test('Mux physical TLS transports, admission and health', python,
         args : ['-B', files('tests/mux_transport.py')[0], mux_transport_test], timeout : 60)
     test('Mux client SOCKS admission, forwarding and independent shutdown', python,
-        args : ['-B', files('tests/mux_client.py')[0], mux_transport_test], timeout : 60)
+        args : ['-B', files('tests/mux_client.py')[0], trojan_exe], timeout : 60)
     test('Mux server target dialing, limits and end-to-end forwarding', python,
         args : ['-B', files('tests/mux_server.py')[0], mux_transport_test], timeout : 60)
     test('Mux credit, fair scheduling, backpressure and admission budget', python,
         args : ['-B', files('tests/mux_flow.py')[0], mux_transport_test], timeout : 60)
     test('Mux GOAWAY, backoff, reload and graceful shutdown', python,
-        args : ['-B', files('tests/mux_recovery.py')[0], mux_transport_test], timeout : 60)
+        args : ['-B', files('tests/mux_recovery.py')[0], mux_transport_test, 'drain'], timeout : 60)
     test('TLS policy, certificate dates and negotiation', python,
-        args : ['-B', files('tests/tls_policy.py')[0], trojan_exe] +
+        args : ['-B', files('tests/tls.py')[0], trojan_exe, 'policy'] +
             (openssl_dep.version().version_compare('>=3.0') ? ['--require-groups'] : []))
     test('Separate server certificate chain', python,
-        args : ['-B', files('tests/chain.py')[0], trojan_exe])
+        args : ['-B', files('tests/tls.py')[0], trojan_exe, 'chain'])
     test('Live reload and runtime stats', python,
         args : ['-B', files('tests/reload.py')[0], trojan_exe])
     test('Local management socket', python,
@@ -140,17 +134,17 @@ if python.found() and find_program('openssl', required : false).found()
         build_by_default : false)
     test('DNS retry, cache and timeout', python, args : [loopback, dns_test, '--dns'])
     test('Shared DNS queries and independent waiters', python,
-        args : ['-B', files('tests/dns_merge.py')[0], dns_test])
+        args : ['-B', files('tests/dns.py')[0], dns_test, 'merge'])
     test('DNS LRU and negative caching', python,
-        args : ['-B', files('tests/dns_cache.py')[0], dns_test])
+        args : ['-B', files('tests/dns.py')[0], dns_test, 'cache'])
     test('DNS worker count, startup rollback and queue limits', python,
-        args : ['-B', files('tests/dns_workers.py')[0], dns_test])
+        args : ['-B', files('tests/dns.py')[0], dns_test, 'workers'])
     test('Outbound dial deadline across DNS, TCP retries and TLS', python,
-        args : ['-B', files('tests/dial_timeout.py')[0], dns_test])
+        args : ['-B', files('tests/dial.py')[0], dns_test, 'timeout'])
     test('Happy Eyeballs dual-stack TCP scheduling', python,
-        args : ['-B', files('tests/happy_eyeballs.py')[0], dns_test])
+        args : ['-B', files('tests/dial.py')[0], dns_test, 'dual'])
     test('DNS and outbound dial metrics via CLI', python,
-        args : ['-B', files('tests/dial_metrics.py')[0], dns_test, ctl_exe])
+        args : ['-B', files('tests/dial.py')[0], dns_test, 'metrics', ctl_exe])
 endif
 
 install_data('LICENSE', 'THIRD_PARTY_NOTICES',

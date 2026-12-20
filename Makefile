@@ -45,8 +45,8 @@ $(OBJDIR)/trojan-web: $(OBJDIR)/web.o $(OBJDIR)/web_auth.o $(OBJDIR)/control_cli
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $^ -o $@ $(shell pkg-config --libs libmicrohttpd libcrypto) -pthread
 
 test-web: $(TARGET) trojan-web
-	python3 -B tests/web.py ./$(TARGET) ./trojan-web
-	python3 -B tests/web_login.py ./$(TARGET) ./trojan-web
+	python3 -B tests/web.py ./$(TARGET) bridge ./trojan-web
+	python3 -B tests/web.py ./$(TARGET) login ./trojan-web
 
 $(OBJDIR)/trojan: $(OBJS) sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OBJS) -o $@ $(LDLIBS)
@@ -59,10 +59,7 @@ $(OBJDIR)/%.o: %.c Makefile VERSION
 
 -include $(OBJDIR)/tests/mux_frame.d $(OBJDIR)/tests/mux_stream.d $(OBJDIR)/tests/mux_transport.d
 
--include $(OBJDIR)/tests/mux_profile.d
-$(OBJDIR)/tests/mux_transport.o $(OBJDIR)/tests/mux_profile.o: private CPPFLAGS += -I.
-$(OBJDIR)/test-mux-profile: $(OBJS) $(OBJDIR)/tests/mux_profile.o sources.txt
-	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=epoll_loop_run,--wrap=epoll_wait,--wrap=malloc,--wrap=calloc,--wrap=free,--wrap=send,--wrap=recv,--wrap=SSL_read,--wrap=SSL_write,--wrap=mux_frame_encode $(filter %.o,$^) -o $@ $(LDLIBS)
+$(OBJDIR)/tests/mux_transport.o: private CPPFLAGS += -I.
 
 $(OBJDIR)/test-mux-transport: $(OBJS) $(OBJDIR)/tests/mux_transport.o $(OBJDIR)/tests/mock_dns.o sources.txt
 	$(CC) $(LDFLAGS) $(HARDEN_LDFLAGS) -Wl,--wrap=epoll_loop_run,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join $(filter %.o,$^) -o $@ $(LDLIBS)
@@ -85,16 +82,16 @@ test: all $(OBJDIR)/test-mux-frame $(OBJDIR)/test-mux-stream $(OBJDIR)/test-mux-
 	$(OBJDIR)/test-mux-stream
 	./$(TARGET) -t -c client.json.example
 	python3 -B tests/security.py ./$(TARGET)
-	python3 -B tests/mux_config.py ./$(TARGET)
-	python3 -B tests/mux_coexist.py ./$(TARGET)
-	python3 -B tests/mux_outage.py ./$(TARGET)
+	python3 -B tests/mux_config.py ./$(TARGET) config
+	python3 -B tests/mux_config.py ./$(TARGET) coexist
+	python3 -B tests/mux_recovery.py ./$(TARGET) outage
 	python3 -B tests/mux_transport.py $(OBJDIR)/test-mux-transport
-	python3 -B tests/mux_client.py $(OBJDIR)/test-mux-transport
+	python3 -B tests/mux_client.py ./$(TARGET)
 	python3 -B tests/mux_server.py $(OBJDIR)/test-mux-transport
 	python3 -B tests/mux_flow.py $(OBJDIR)/test-mux-transport
-	python3 -B tests/mux_recovery.py $(OBJDIR)/test-mux-transport
-	python3 -B tests/tls_policy.py ./$(TARGET)
-	python3 -B tests/chain.py ./$(TARGET)
+	python3 -B tests/mux_recovery.py $(OBJDIR)/test-mux-transport drain
+	python3 -B tests/tls.py ./$(TARGET) policy
+	python3 -B tests/tls.py ./$(TARGET) chain
 	python3 -B tests/reload.py ./$(TARGET)
 	python3 -B tests/control.py ./$(TARGET)
 	python3 -B tests/ctl.py ./$(TARGET) ./trojan-ctl
@@ -104,12 +101,12 @@ test: all $(OBJDIR)/test-mux-frame $(OBJDIR)/test-mux-stream $(OBJDIR)/test-mux-
 	python3 tests/loopback.py ./$(TARGET)
 	python3 tests/loopback.py ./$(TARGET) --udp
 	python3 tests/loopback.py $(OBJDIR)/test-dns --dns
-	python3 -B tests/dns_merge.py $(OBJDIR)/test-dns
-	python3 -B tests/dns_cache.py $(OBJDIR)/test-dns
-	python3 -B tests/dns_workers.py $(OBJDIR)/test-dns
-	python3 -B tests/dial_timeout.py $(OBJDIR)/test-dns
-	python3 -B tests/happy_eyeballs.py $(OBJDIR)/test-dns
-	python3 -B tests/dial_metrics.py $(OBJDIR)/test-dns ./trojan-ctl
+	python3 -B tests/dns.py $(OBJDIR)/test-dns merge
+	python3 -B tests/dns.py $(OBJDIR)/test-dns cache
+	python3 -B tests/dns.py $(OBJDIR)/test-dns workers
+	python3 -B tests/dial.py $(OBJDIR)/test-dns timeout
+	python3 -B tests/dial.py $(OBJDIR)/test-dns dual
+	python3 -B tests/dial.py $(OBJDIR)/test-dns metrics ./trojan-ctl
 
 clean:
 	rm -rf build/make-release build/make-debug build/make-release-* build/make-debug-*

@@ -1,5 +1,6 @@
 """Run the real client and server over loopback, with a temporary TLS identity."""
 from concurrent.futures import ThreadPoolExecutor
+import argparse
 import hashlib
 import json
 import select
@@ -15,7 +16,19 @@ import tempfile
 import time
 
 HOST = '127.0.0.1'
+PASSWORD = 'loopback'
+DIGEST = hashlib.sha224(PASSWORD.encode()).hexdigest().encode()
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else './trojan').resolve()
+
+
+def run_case(**cases):
+    """Select one independent case: script BINARY CASE [case-specific args]."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument('binary')
+    parser.add_argument('case', choices=cases)
+    parser.add_argument('args', nargs=argparse.REMAINDER)
+    options = parser.parse_args()
+    cases[options.case](*options.args)
 
 
 def receive(sock, length):
@@ -28,15 +41,36 @@ def receive(sock, length):
     return data
 
 
+def roundtrip(pair, payload):
+    source, target = pair
+    source.sendall(payload)
+    target.sendall(receive(target, len(payload)))
+    if receive(source, len(payload)) != payload:
+        raise RuntimeError('echo mismatch')
+
+
+def free_port(host=HOST):
+    with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET) as reserve:
+        reserve.bind((host, 0))
+        return reserve.getsockname()[1]
+
+
+@contextmanager
+def listener(timeout=4):
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        sock.listen()
+        sock.settimeout(timeout)
+        yield sock
+
+
 @contextmanager
 def proxy(directory, mode, tls, remote=443, listen=HOST, upstream=HOST, passwords=None,
           binary=BINARY, stderr=None, probe_tls=False, **options):
-    with socket.socket(socket.AF_INET6 if ':' in listen else socket.AF_INET) as reserve:
-        reserve.bind((listen, 0))
-        port = reserve.getsockname()[1]
+    port = free_port(listen)
     config = dict(run_type=mode, local_addr=listen, local_port=port,
-                  remote_addr=upstream, remote_port=remote, password=passwords or ['loopback'],
-                  ssl=tls, pool_size=1, log_level=2, **options)
+                  remote_addr=upstream, remote_port=remote, password=passwords or [PASSWORD],
+                  ssl=tls, log_level=2, **options)
     path = directory / (mode + '.json')
     path.write_text(json.dumps(config))
     proc = subprocess.Popen([binary, '-c', path], stderr=stderr)
@@ -76,6 +110,20 @@ def request(sock, port, early=b'', host=HOST):
 
 def fd_count(proc):
     return len(list(Path(f'/proc/{proc.pid}/fd').iterdir()))
+
+
+def wait_fds(proc, expected):
+    deadline = time.monotonic() + 3
+    while (actual := fd_count(proc)) != expected:
+        assert time.monotonic() < deadline, (expected, actual)
+        time.sleep(.02)
+
+
+def rss_kib(proc):
+    for line in Path(f'/proc/{proc.pid}/smaps_rollup').read_text().splitlines():
+        if line.startswith('Rss:'):
+            return int(line.split()[1])
+    raise RuntimeError('RSS unavailable')
 
 
 @contextmanager
@@ -226,6 +274,18 @@ def endpoint(host, port):
     return addr + port.to_bytes(2, 'big')
 
 
+def trojan_header(command, port):
+    return DIGEST + b'\r\n' + bytes([command]) + endpoint(HOST, port) + b'\r\n'
+
+
+def expect_quiet(*sockets, timeout_ms=100):
+    # poll also works when the driver holds more than FD_SETSIZE sockets.
+    poller = select.poll()
+    for sock in sockets:
+        poller.register(sock, select.POLLIN)
+    assert not poller.poll(timeout_ms)
+
+
 @contextmanager
 def associate(client, host=HOST):
     family = socket.AF_INET6 if ':' in host else socket.AF_INET
@@ -260,7 +320,7 @@ def udp_roundtrip(client, host, family):
             if payload == b'first':
                 other.sendto(prefix + b'wrong source', relay)
                 other.sendto(b'unsolicited', sender)
-                assert not select.select([target, source], [], [], .1)[0]
+                expect_quiet(target, source)
             target.sendto(data, sender)
             assert source.recv(65535) == prefix + payload
         # A second target on the same association must have its own reply header.
@@ -280,12 +340,12 @@ def udp_wire(server, cert):
             context.wrap_socket(raw, server_hostname='localhost') as stream:
         target.bind((HOST, 0))
         target.settimeout(3)
-        header = hashlib.sha224(b'loopback').hexdigest().encode() + b'\r\n\x03' + endpoint(HOST, 0) + b'\r\n'
+        header = trojan_header(3, 0)
         address = endpoint(HOST, target.getsockname()[1])
         first = address + b'\x00\x04\r\nA\r\nB'
         second = address + b'\x00\x03\r\nxyz'
         stream.sendall(header + first[:-2])
-        assert not select.select([target], [], [], .1)[0]
+        expect_quiet(target)
         stream.sendall(first[-2:] + second)
         for frame in (first, second):
             data, sender = target.recvfrom(65535)
@@ -300,7 +360,7 @@ def check_udp_client_wire(directory, cert, key):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     context.set_alpn_protocols(['http/1.1'])
-    header = hashlib.sha224(b'loopback').hexdigest().encode() + b'\r\n\x03' + endpoint(HOST, 0) + b'\r\n'
+    header = trojan_header(3, 0)
     address = endpoint('udp.test', 1234)
     frame = address + b'\x00\x03\r\nabc'
 
@@ -315,13 +375,10 @@ def check_udp_client_wire(directory, cert, key):
                     stream.sendall(frame)
                 assert stream.recv(1) == b''
 
-    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
-        listener.bind((HOST, 0))
-        listener.listen()
-        listener.settimeout(4)
-        result = pool.submit(serve, listener)
+    with listener() as server, ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(serve, server)
         tls = dict(cert=cert, sni='localhost', alpn=['h2', 'http/1.1'])
-        with proxy(directory, 'client', tls, listener.getsockname()[1]) as (client, _):
+        with proxy(directory, 'client', tls, server.getsockname()[1]) as (client, _):
             with associate(client) as (_, source, relay):
                 packet = bytes(3) + address + b'abc'
                 for _ in range(2):
@@ -372,7 +429,7 @@ def check_udp_dns(client):
             target.sendto(data, sender)
             assert source.recv(65535) == bytes(3) + endpoint(HOST, port) + data
         # The timed-out result must not cause a delayed send.
-        assert not select.select([target], [], [], 1.2)[0]
+        expect_quiet(target, timeout_ms=1200)
 
 
 def certificate(directory, days=1):
@@ -416,11 +473,19 @@ def read_stats(proc, log):
     raise AssertionError(report)
 
 
+def parse_stats(line):
+    return {k: int(v) for k, v in (pair.split('=') for pair in line.split()[1:])}
+
+
+def counters(proc, log):
+    line = next(s for s in read_stats(proc, log).splitlines() if s.startswith(b'stats '))
+    return parse_stats(line.decode())
+
+
 def wait_stats(proc, log, **expected):
     deadline = time.monotonic() + 4
     while True:
-        line = next(s for s in read_stats(proc, log).splitlines() if s.startswith(b'stats '))
-        report = {k: int(v) for k, v in (p.split('=') for p in line.decode().split()[1:])}
+        report = counters(proc, log)
         if all(report[k] == v for k, v in expected.items()):
             return report
         if time.monotonic() >= deadline:
@@ -497,8 +562,5 @@ def run(directory, target):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
-        listener.bind((HOST, 0))
-        listener.listen()
-        listener.settimeout(4)
-        run(Path(tmp), listener)
+    with tempfile.TemporaryDirectory() as tmp, listener() as target:
+        run(Path(tmp), target)

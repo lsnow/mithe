@@ -7,7 +7,7 @@ import ssl
 import tempfile
 import time
 
-from loopback import HOST, associate, certificate, endpoint, proxy, receive, request, tunnel
+from loopback import HOST, associate, certificate, endpoint, parse_stats, proxy, receive, request, tunnel
 
 
 def wait_line(log, start, prefix):
@@ -37,7 +37,7 @@ def stats(proc, log, periodic=False):
     if not periodic:
         proc.send_signal(signal.SIGUSR1)
     report = wait_line(log, start, 'stats ')
-    return {k: int(v) for k, v in (pair.split('=') for pair in report.split()[1:])}
+    return parse_stats(report)
 
 
 def check(work, target, fallback, datagram):
