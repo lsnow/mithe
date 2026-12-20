@@ -60,6 +60,8 @@ Use PEM CA certificates for this chain only (up to 16 certificates, 1 MiB), not 
 
 In server mode, `remote_addr` and `remote_port` specify the fallback service, not the Trojan listener. This example expects a plain HTTP server on `127.0.0.1:80`.
 
+### DNS and outbound connections
+
 For dual-stack destinations, `tcp.happy_eyeballs` (default `true`) alternates address families with up to two simultaneous TCP attempts. `tcp.happy_eyeballs_delay` sets the head start in milliseconds (10–2000, default 250). Set `tcp.prefer_ipv4` to `true` to try IPv4 first instead of following resolver order. Disable `tcp.happy_eyeballs` for sequential retries.
 
 `dial_timeout` (default 15 seconds) limits each outbound connection, including DNS queueing, address retries and client TLS negotiation. Set it to `0` to disable only this overall limit. The separate `dns_timeout`, `connect_timeout` and `handshake_timeout` still apply.
@@ -68,7 +70,13 @@ Set `dns_workers` to the number of DNS threads per process (1–16, default 2). 
 
 Both modes share a per-process DNS cache between TCP and UDP. Set `dns_cache_size` (default 256, maximum 4096) and `dns_cache_ttl` (default 60 seconds). Setting either to `0` disables caching. `dns_negative_ttl` caches missing names for 5 seconds by default; set it to `0` to disable only negative caching. Reloading clears the cache.
 
-Leave `mux` omitted or `mux.enabled` set to `false`. This build validates the reserved settings but does not support multiplexed traffic. `preconnect_size` still controls single-use TLS preconnections; legacy `pool_size` does not enable either feature.
+### TLS preconnections and experimental TCP multiplexing
+
+For standard Trojan connections, set `preconnect_size` on the client to keep single-use TLS connections ready. Legacy `pool_size` does not enable preconnections or multiplexing.
+
+**Leave `mux` out of production configurations.** The `trojan` executable rejects `mux.enabled: true`. Only the [isolated TCP multiplexing build](docs/mux.md) supports sharing TLS connections across streams. UDP uses the standard path.
+
+In the isolated build, the first TCP request starts two physical connections (`mux.min_connections`). The client can grow to four (`mux.max_connections`) by default and retire idle connections above the minimum. To use automatic scaling, omit `mux.connections`; that legacy fixed-size setting cannot be combined with either limit.
 
 ### Check and run
 
