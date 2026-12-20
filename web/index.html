@@ -11,7 +11,7 @@
 <header><div class="wrap bar"><strong>Trojan C <small>本机监控</small></strong><span id="state" role="status">未连接</span></div></header>
 <main class="wrap">
   <section id="login">
-    <small>LOCAL / 01</small><h1>连接管理接口</h1>
+    <h1>连接管理接口</h1>
     <p>使用启动终端提供的一次性链接自动登录。刷新或断开后，请按终端提示生成新链接。</p>
     <p>仅在使用 -k 启动时输入文件中的访问令牌，不要输入代理密码。</p>
     <label for="token">访问令牌</label>
@@ -20,13 +20,18 @@
     <noscript>请启用 JavaScript。</noscript>
   </section>
   <div id="dashboard" hidden>
-    <div class="bar"><div class="heading"><h1 id="title">运行概览</h1><p id="meta"></p></div>
+    <div class="bar"><div class="heading"><h1 id="title">运行概览</h1><small id="access"></small></div>
       <nav><button id="refresh">刷新</button> <button id="reload" hidden>重载配置</button> <button id="logout">断开</button></nav>
     </div>
     <p id="result" role="status"></p>
     <p id="warning" role="status"></p>
     <div class="overview">
-      <div class="grid" id="summary"></div>
+      <dl id="summary">
+        <div><dt>当前连接数</dt><dd id="active"></dd></div>
+        <div><dt>运行时间</dt><dd id="uptime"></dd></div>
+        <div><dt>累计上传</dt><dd id="uploaded"></dd></div>
+        <div><dt>累计下载</dt><dd id="downloaded"></dd></div>
+      </dl>
       <section class="traffic">
         <div class="bar">
           <div class="heading"><h2>实时网速</h2><small>仅统计 TCP 流量 · 每 2 秒刷新</small></div>
@@ -37,32 +42,11 @@
         </svg>
       </section>
     </div>
-    <details id="advanced">
-      <summary>高级统计</summary>
-      <div id="monitor" class="grid" hidden>
-        <section class="traffic">
-          <div class="bar"><h2>资源趋势</h2><span id="usage"></span></div>
-          <svg viewBox="0 0 800 108" preserveAspectRatio="none" role="img" aria-label="最近 30 次 CPU 与常驻内存采样，分别按峰值缩放">
-            <polyline id="cpu"></polyline><polyline id="rss"></polyline>
-          </svg>
-          <small id="scale"></small>
-        </section>
-        <section><h2>进程资源</h2><dl id="resources"></dl></section>
-        <section><h2>连接性能</h2><dl id="performance"></dl></section>
-        <section id="muxPanel" hidden><h2>TCP 多路复用</h2><dl id="mux"></dl></section>
-        <section><h2>DNS 缓存</h2><dl id="dnsCache"></dl></section>
-        <section><h2>DNS 调度</h2><dl id="dnsQueue"></dl></section>
-        <section><h2>出站拨号</h2><dl id="dial"></dl></section>
-      </div>
-      <div id="groups" class="grid"></div>
-      <section id="security" hidden>
-        <div class="bar"><h2>TLS 安全状态</h2><p id="policy"></p></div>
-        <div id="negotiated" class="grid"></div>
-        <div id="suites" hidden><h3>已协商密码套件</h3><dl></dl></div>
-        <small>按成功握手累计，含恢复会话和预连接。重载不会清零。</small>
-      </section>
-      <details id="allMetrics"><summary>全部统计指标</summary><dl id="raw"></dl></details>
-    </details>
+    <dl id="usage">
+      <div title="进程 CPU 使用率，单核为 100%"><dt>CPU</dt><dd id="cpu"></dd></div>
+      <div title="进程常驻内存（RSS）"><dt>内存</dt><dd id="memory"></dd></div>
+      <div title="成功建立出站 TCP 连接的平均耗时，含重试，不是实时 Ping"><dt>平均连接延迟</dt><dd id="latency"></dd></div>
+    </dl>
   </div>
   <p id="error" role="alert"></p>
 </main>

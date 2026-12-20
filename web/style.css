@@ -1,9 +1,20 @@
 :root {
-  color-scheme:dark;
-  --line:#283b48; --muted:#a6bbc9; --mint:#54e1b9; --sky:#85bcff; --gap:10px;
+  color-scheme:light;
+  --bg:#fafafa; --surface:#fff; --button:#f2f2f2; --border:#888;
+  --text:#171717; --muted:#606060; --line:#e3e3e3;
+  --accent:#2563eb; --on-accent:#fff; --warning:#895500; --error:#b42318;
+  --gap:10px;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    color-scheme:dark;
+    --bg:#121212; --surface:#1a1a1a; --button:#242424; --border:#777;
+    --text:#ededed; --muted:#a8a8a8; --line:#303030;
+    --accent:#60a5fa; --on-accent:#101010; --warning:#e6b653; --error:#ff8787;
+  }
 }
 * {box-sizing:border-box}
-body {margin:0; background:#0a131d; color:#eff7fa; font:14px/1.4 system-ui,sans-serif; font-variant-numeric:tabular-nums}
+body {margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui,sans-serif; font-variant-numeric:tabular-nums}
 .wrap {width:min(1200px,96%); margin:auto}
 header {border-bottom:1px solid var(--line); padding:10px 0; margin-bottom:12px}
 strong {font-size:17px} strong small {margin-left:8px; font-weight:400}
@@ -11,98 +22,46 @@ strong {font-size:17px} strong small {margin-left:8px; font-weight:400}
 .bar {justify-content:space-between}
 .heading {align-items:baseline}
 nav {gap:6px}
-h1,h2,h3,p,dl,dd {margin:0}
-h1 {font-size:20px} h2 {font-size:15px} h3 {font-size:14px}
-p,small,dt {color:var(--muted)} small,#meta,#policy,#state {font-size:13px}
-section,details {border:1px solid var(--line); background:#101f2c; padding:10px 14px; border-radius:10px; min-width:0}
-button,input {padding:6px 12px; font:inherit; border:1px solid #395266; border-radius:7px; background:#192f40; color:inherit}
-button,summary {cursor:pointer} button:hover {border-color:var(--mint)} button:disabled {opacity:.5}
-#login {max-width:440px; margin:12vh auto 0; padding:24px; line-height:1.6}
-#login small {letter-spacing:.15em; color:var(--mint)}
+h1,h2,p,dl,dd {margin:0}
+h1 {font-size:20px} h2 {font-size:15px}
+p,small,dt {color:var(--muted)} small,dt,#state {font-size:13px}
+button,input {padding:6px 12px; font:inherit; border:1px solid var(--border); border-radius:6px; background:var(--button); color:inherit}
+button {cursor:pointer} button:hover {border-color:var(--accent)} button:disabled {opacity:.5}
+button:focus-visible,input:focus-visible {outline:2px solid var(--accent); outline-offset:2px}
+#login {max-width:440px; margin:12vh auto 0; padding:24px; line-height:1.6; border:1px solid var(--line); border-radius:8px; background:var(--surface)}
 #login p {margin-top:6px}
 label {display:block; margin-top:16px}
-input {display:block; width:100%; margin:5px 0 14px; background:#0a131d}
-#connect {width:100%; background:var(--mint); color:#092826; font-weight:700}
-#state,#result,#policy {color:var(--mint)} #policy.warn,#warning {color:#ffbc80}
-#result:not(:empty),#error:not(:empty) {margin-top:8px}
-#error {text-align:center; color:#ffac97}
-
-/* Keep the graph and the four headline metrics in one band. */
-.grid,.overview {display:grid; gap:var(--gap); min-width:0}
-#dashboard > * + *,#advanced > * + * {margin-top:var(--gap)}
+input {display:block; width:100%; margin:5px 0 14px; background:var(--bg)}
+#connect {width:100%; background:var(--accent); border-color:var(--accent); color:var(--on-accent); font-weight:700}
+#state {color:var(--muted)} #warning {color:var(--warning)}
+#error {text-align:center; color:var(--error); margin-top:8px}
+#dashboard > * + * {margin-top:var(--gap)}
 #result:empty,#warning:empty {display:none}
-.overview {grid-template-columns:minmax(0,2fr) minmax(0,3fr)}
-#summary {grid-template-columns:repeat(2,minmax(0,1fr))}
-#summary section {display:flex; flex-direction:column; justify-content:center}
-b {font-size:clamp(18px,1.7vw,22px); overflow-wrap:anywhere}
+.overview {display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr); gap:16px; padding:16px 0; border-block:1px solid var(--line)}
+#summary {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:center; gap:14px}
+#summary dd {font-size:clamp(18px,1.7vw,22px); font-weight:600; overflow-wrap:anywhere}
 .traffic {display:flex; flex-direction:column; gap:6px}
 svg {display:block; width:100%; flex:1 0 76px; height:76px; background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 25%)}
 polyline {fill:none; stroke-width:2; vector-effect:non-scaling-stroke}
-#up,#cpu {stroke:var(--mint)} #down,#rss {stroke:var(--sky)}
-#rates,#usage {display:flex; flex-wrap:wrap; gap:2px 14px}
-#rates span:first-child,#usage span:first-child {color:var(--mint)}
-#rates span:last-child,#usage span:last-child {color:var(--sky)}
-#monitor[hidden] {display:none}
-#monitor {grid-template-columns:1fr 1fr 1.25fr}
-#monitor dl {grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px 14px}
-#scale {font-size:12px}
-@media(max-width:1100px) {
-  #monitor {grid-template-columns:1fr 1fr}
-  #monitor .traffic {grid-column:1 / -1}
-}
-@media(max-width:740px) {
-  #monitor {grid-template-columns:1fr}
-}
-
-/* Each label and value stays together, even with long counters or suite names. */
-#groups {grid-template-columns:repeat(3,minmax(0,1fr))}
-dl {display:grid; gap:3px 18px; margin-top:6px; font-size:13px}
-dl > div {display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; column-gap:6px; overflow-wrap:anywhere}
-dd {margin-left:auto; text-align:right; font-weight:600}
-#groups dl {grid-template-columns:repeat(2,minmax(0,1fr))}
-#negotiated {grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); gap:0; margin:10px 0}
-#negotiated section {border:0; border-radius:0; padding:0 16px}
-#negotiated section + section {border-left:1px solid var(--line)}
-#negotiated section:first-child {padding-left:0}
-#negotiated section:last-child {padding-right:0}
-#suites {border-top:1px solid var(--line); padding:8px 0}
-#suites:not([hidden]) {display:flex; gap:6px 16px; align-items:baseline; flex-wrap:wrap}
-#suites dl {display:flex; flex-wrap:wrap; gap:4px 14px; margin:0}
-#suites dt {font-family:monospace}
-#advanced {margin-bottom:16px}
-#advanced[open] {background:transparent; border:0; padding:0}
-#advanced[open] > summary {padding:10px 14px; color:var(--mint)}
-#raw {grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr)); font-family:monospace; gap:0 20px}
-#raw > div {padding:4px 0; border-top:1px solid var(--line)}
-
-@media(min-width:961px),(max-width:600px) {
-  #groups dl {column-gap:10px}
-  #groups dl > div:nth-child(even) {border-left:1px solid var(--line); padding-left:10px}
-}
-@media(max-width:960px) {
-  #groups dl {grid-template-columns:1fr}
-  #negotiated section {padding:0 10px}
-}
+#up {stroke:var(--muted)} #down {stroke:var(--accent)}
+#rates {display:flex; flex-wrap:wrap; gap:2px 14px}
+#rates span:first-child {color:var(--muted)}
+#rates span:last-child {color:var(--accent)}
+#usage {display:flex; flex-wrap:wrap; gap:6px 24px; padding-bottom:12px}
+#usage div {display:flex; align-items:baseline; gap:8px}
 @media(max-width:800px) {
   :root {--gap:8px}
-  .overview {grid-template-columns:1fr}
+  .overview {grid-template-columns:minmax(0,1fr)}
   #summary {grid-template-columns:repeat(4,minmax(0,1fr))}
-  section,details {padding:9px 10px}
-  #negotiated {grid-auto-flow:row; grid-template-columns:repeat(2,minmax(0,1fr)); row-gap:10px}
-  #negotiated section:nth-child(odd) {border-left:0; padding-left:0}
-  #negotiated section:nth-child(even) {padding-right:0}
   button {padding:8px 12px}
 }
 @media(max-width:600px) {
   .wrap {width:calc(100% - 20px)}
   header {margin-bottom:8px}
-  #summary,#groups dl {grid-template-columns:repeat(2,minmax(0,1fr))}
-  #groups {grid-template-columns:1fr}
+  #summary {grid-template-columns:repeat(2,minmax(0,1fr))}
   .traffic .bar,.heading {gap:3px 8px}
   #dashboard > .bar {row-gap:8px}
+  #usage {justify-content:space-between; column-gap:10px}
+  #usage div {flex-direction:column; gap:2px}
   #login {padding:18px}
-}
-@media(max-width:400px) {
-  #negotiated {grid-template-columns:1fr}
-  #negotiated section:nth-child(n) {padding:0; border-left:0}
 }
