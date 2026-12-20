@@ -1,4 +1,4 @@
-"""Opt-in Linux loopback profiler. See docs/mux-profile.md for measurement scopes."""
+"""Opt-in Linux loopback profiler for standard and multiplexed TCP."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack

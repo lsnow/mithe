@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Private protocol, not a standard Trojan request. See docs/mux.md. */
+/* Private protocol, not a standard Trojan request. */
 #define MUX_FRAME_VERSION 1
 #define MUX_HEADER_SIZE 8u
 #define MUX_FRAME_MAX 16384u

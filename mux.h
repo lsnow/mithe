@@ -11,7 +11,7 @@
 #define MUX_STREAM_WINDOW_MAX MUX_CONNECTION_WINDOW_MAX
 
 /* A transport owns the stream ID namespace. Neither type is a socket peer
- * or an entry in the single-use preconnection pool. See docs/mux.md. */
+ * or an entry in the single-use preconnection pool. */
 typedef struct mux_transport mux_transport_t;
 typedef struct mux_stream mux_stream_t;
 
