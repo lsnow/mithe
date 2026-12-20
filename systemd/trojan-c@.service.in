@@ -4,8 +4,6 @@ After=network.target
 
 [Service]
 Type=exec
-User=trojan-c
-Group=trojan-c
 WorkingDirectory=/etc/trojan-c
 RuntimeDirectory=trojan-c-%i
 RuntimeDirectoryMode=0700

@@ -169,7 +169,6 @@ if get_option('systemd')
     unit.set('BINDIR', get_option('prefix') / get_option('bindir'))
     configure_file(input : 'systemd/trojan-c@.service.in', output : 'trojan-c@.service',
         configuration : unit, install_dir : 'lib/systemd/system')
-    install_data('systemd/trojan-c.conf', install_dir : 'lib/sysusers.d')
 endif
 
 # Summary

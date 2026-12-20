@@ -121,7 +121,6 @@ BINDIR ?= $(PREFIX)/bin
 EXAMPLESDIR = $(PREFIX)/share/trojan/examples
 LICENSEDIR = $(PREFIX)/share/licenses/trojan-c
 UNITDIR = $(PREFIX)/lib/systemd/system
-SYSUSERSDIR = $(PREFIX)/lib/sysusers.d
 WITH_SYSTEMD ?= 1
 
 install: all
@@ -131,7 +130,6 @@ install: all
 ifeq ($(WITH_SYSTEMD),1)
 	awk -v bindir='$(BINDIR)' '{gsub(/@BINDIR@/, bindir); print}' systemd/trojan-c@.service.in > $(OBJDIR)/trojan-c@.service
 	install -Dm644 $(OBJDIR)/trojan-c@.service "$(DESTDIR)$(UNITDIR)/trojan-c@.service"
-	install -Dm644 systemd/trojan-c.conf "$(DESTDIR)$(SYSUSERSDIR)/trojan-c.conf"
 endif
 
 uninstall:
@@ -139,7 +137,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(LICENSEDIR)/LICENSE" "$(DESTDIR)$(LICENSEDIR)/THIRD_PARTY_NOTICES"
 	rm -f "$(DESTDIR)$(EXAMPLESDIR)/client.json.example" "$(DESTDIR)$(EXAMPLESDIR)/server.json.example"
 ifeq ($(WITH_SYSTEMD),1)
-	rm -f "$(DESTDIR)$(UNITDIR)/trojan-c@.service" "$(DESTDIR)$(SYSUSERSDIR)/trojan-c.conf"
+	rm -f "$(DESTDIR)$(UNITDIR)/trojan-c@.service"
 endif
 
 .PHONY: test-install

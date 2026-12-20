@@ -33,11 +33,13 @@ def check(root, prefix, systemd):
     for mode in ['client', 'server']:
         path = f'{mode}.json.example'
         assert (examples / path).read_bytes() == (ROOT / path).read_bytes()
-    assert unit.exists() == users.exists() == systemd
+    assert unit.exists() == systemd
+    assert not users.exists()
     if systemd:
         assert f'ExecStart="{prefix}/bin/trojan"' in unit.read_text()
         assert str(root) not in unit.read_text()
         settings = unit.read_text().splitlines()
+        assert not any(line.strip().startswith(('User=', 'Group=')) for line in settings)
         for setting in ('RuntimeDirectory=trojan-c-%i', 'RuntimeDirectoryMode=0700',
                         'ExecReload=/bin/kill -HUP $MAINPID', 'NoNewPrivileges=yes',
                         'LimitCORE=0', 'MemoryDenyWriteExecute=yes', 'RestrictNamespaces=yes',
@@ -50,8 +52,6 @@ def check(root, prefix, systemd):
             shutil.copy2(shutil.which('kill'), root / 'bin/kill')
             run('systemd-analyze', f'--root={root}', '--man=no', '--generators=no',
                 '--recursive-errors=no', 'verify', 'trojan-c@client.service', 'trojan-c@server.service')
-        if shutil.which('systemd-sysusers'):
-            run('systemd-sysusers', f'--root={root}', '--dry-run')
     return {binary, ctl, web, examples / 'client.json.example', examples / 'server.json.example', unit, users} | notices
 
 
