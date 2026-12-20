@@ -13,7 +13,10 @@ from unittest.mock import patch
 
 from benchmark import bulk, record_cpu, relay_cpu_ns, roundtrip, rss_kib
 from loopback import certificate, fd_count, proxy, tunnel, wait_stats
-from mux_transport import ALPN, listener
+from mux_transport import listener
+
+# Only pre-activation binaries selected with --legacy use the old wire name.
+LEGACY_ALPN = 'trojan-mux/1'
 
 
 def percentiles(samples):
@@ -56,7 +59,8 @@ def measure(args, label, iteration):
     mux = label in ('before', 'after', 'adaptive')
     pre = 2 if label == 'preconnect' else 0
     build = args.before if label == 'before' else args.after
-    binary = build.resolve() / ('test-mux-transport' if mux else 'trojan')
+    legacy = mux and ('before' if label == 'before' else 'after') in args.legacy
+    binary = build.resolve() / ('test-mux-transport' if legacy else 'trojan')
     row = dict(label=label, iteration=iteration, samples=args.samples, delay_ms=args.delay_ms)
     if not args.churn:
         row.update(streams=args.streams, mib=args.mib, parallel=args.parallel, duplex=args.duplex)
@@ -65,15 +69,17 @@ def measure(args, label, iteration):
         work = Path(resources.enter_context(tempfile.TemporaryDirectory()))
         cert, key = certificate(work)
         target = resources.enter_context(listener())
-        server_tls = dict(cert=cert, key=key, alpn=([ALPN] if mux else []) + ['http/1.1'])
+        server_tls = dict(cert=cert, key=key, alpn=([LEGACY_ALPN] if legacy else []) + ['http/1.1'])
         client_tls = dict(cert=cert, sni='localhost', alpn=['http/1.1'])
         if args.churn:
             server_tls['session_ticket'] = client_tls['session_ticket'] = True
         server_opts, client_opts = {}, {}
         if mux:
-            resources.enter_context(patch.dict(os.environ, TEST_MUX_CLIENT='1'))
+            if legacy:
+                resources.enter_context(patch.dict(os.environ, TEST_MUX_CLIENT='1'))
+            row['legacy_fixture'] = legacy
             window = 8 << 20 if label == 'adaptive' else args.stream_window
-            limits = dict(max_streams=1024, idle_timeout=0, keepalive_interval=0,
+            limits = dict(enabled=not legacy, max_streams=1024, idle_timeout=0, keepalive_interval=0,
                           stream_window=window, connection_window=args.connection_window)
             server_opts['mux'] = limits
             client_opts['mux'] = dict(limits, connections=args.connections)
@@ -202,6 +208,8 @@ def main():
     parser.add_argument('--connection-window', type=int, default=1048576)
     parser.add_argument('--adaptive', action='store_true', help='also run after with an 8 MiB stream cap')
     parser.add_argument('--controls', action='store_true', help='also run standard and preconnected after builds')
+    parser.add_argument('--legacy', choices=['before', 'after'], action='append', default=[],
+                        help='use the pre-activation test fixture for this historical build (repeatable)')
     args = parser.parse_args()
     if not __debug__:
         parser.error('loopback protocol checks require Python assertions')

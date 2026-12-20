@@ -11,11 +11,10 @@ import socket
 import subprocess
 import tempfile
 import time
-from unittest.mock import patch
 
 from benchmark import bulk, record_cpu, relay_cpu_ns, roundtrip, rss_kib
 from loopback import certificate, fd_count, proxy, tunnel, wait_stats
-from mux_transport import ALPN, listener
+from mux_transport import listener
 
 
 def snapshot(proc, log):
@@ -72,10 +71,10 @@ def traced(directory, binary, output):
 def measure(args, directory):
     mux = args.mode == 'mux'
     instrument = args.tool == 'counts'
-    name = 'test-mux-profile' if instrument else ('test-mux-transport' if mux else 'trojan')
+    name = 'test-mux-profile' if instrument else 'trojan'
     binary = args.build.resolve() / name
     cert, key = certificate(directory)
-    limits = dict(max_streams=1024, idle_timeout=0, keepalive_interval=0,
+    limits = dict(enabled=True, max_streams=1024, idle_timeout=0, keepalive_interval=0,
                   stream_window=args.stream_window, connection_window=args.connection_window)
     procs, logs = {}, {}
     result = dict(mode=args.mode, workload=args.workload, streams=args.streams, tool=args.tool,
@@ -84,10 +83,6 @@ def measure(args, directory):
     if mux:
         result.update(stream_window=args.stream_window, connection_window=args.connection_window)
     with ExitStack() as stack:
-        if mux:
-            stack.enter_context(patch.dict(os.environ, TEST_MUX_CLIENT='1'))
-        elif os.environ.get('TEST_MUX_CLIENT') is not None:
-            raise RuntimeError('Unset TEST_MUX_CLIENT for the standard baseline')
         target = stack.enter_context(listener())
         port = 443
         for role in ('server', 'client'):
@@ -95,7 +90,7 @@ def measure(args, directory):
             if not server and args.delay_ms:
                 from mux_delay import delayed
                 port = stack.enter_context(delayed(port, args.delay_ms))
-            tls = (dict(cert=cert, key=key, alpn=([ALPN] if mux else []) + ['http/1.1']) if server else
+            tls = (dict(cert=cert, key=key, alpn=['http/1.1']) if server else
                    dict(cert=cert, sni='localhost', alpn=['http/1.1']))
             options = dict(max_connections=max(4096, args.streams + 16))
             if mux:

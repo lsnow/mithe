@@ -194,6 +194,15 @@ static int select_alpn(SSL *ssl, const unsigned char **out, unsigned char *out_l
 {
     (void)ssl;
     const config_t *cfg = arg;
+    /* Dedicated mux sockets offer exactly one protocol. Never select it for
+     * ordinary Trojan, UDP, fallback or mixed application protocol offers. */
+    if (cfg->mux.enabled && in_len == sizeof(MUX_ALPN) && in[0] == sizeof(MUX_ALPN) - 1 &&
+        !memcmp(in + 1, MUX_ALPN, sizeof(MUX_ALPN) - 1)) {
+        *out = in + 1;
+        *out_len = in[0];
+        return SSL_TLSEXT_ERR_OK;
+    }
+    if (!cfg->ssl.alpn_len) return SSL_TLSEXT_ERR_NOACK;
     unsigned char *selected;
     if (SSL_select_next_proto(&selected, out_len, cfg->ssl.alpn, cfg->ssl.alpn_len,
                               in, in_len) != OPENSSL_NPN_NEGOTIATED) {
@@ -465,7 +474,7 @@ SSL_CTX *tls_context_new(config_t *cfg)
     if (cfg->ssl.curves[0] && !SSL_CTX_set1_curves_list(ctx, cfg->ssl.curves)) {
         goto fail;
     }
-    if (cfg->ssl.alpn_len) {
+    if (cfg->ssl.alpn_len || (server && cfg->mux.enabled)) {
         field = "ssl.alpn";
         if (server) {
             SSL_CTX_set_alpn_select_cb(ctx, select_alpn, (void *)cfg);

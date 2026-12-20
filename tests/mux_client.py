@@ -11,8 +11,8 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from loopback import HOST, certificate, endpoint, fd_count, proxy, receive, wait_stats, udp_roundtrip
-from mux_transport import ALPN, DIGEST, listener, settings, eof
+from loopback import HOST, certificate, endpoint, fd_count, receive, wait_stats, udp_roundtrip
+from mux_transport import ALPN, DIGEST, listener, proxy, settings, eof
 
 OPEN, OK, ERROR, DATA, FIN, RESET, UPDATE = range(1, 8)
 TARGET = endpoint('localhost', 8080)
@@ -267,7 +267,7 @@ def main(tmp):
     check_disconnect()
     check_expiry()
     check_many()
-    with proxy(work, 'server', dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])) as (upstream, _), \
+    with proxy(work, 'server', dict(cert=cert, key=key, alpn=['http/1.1'])) as (upstream, _), \
             proxy(work, 'client', tls, upstream) as (port, _):
         udp_roundtrip(port, HOST, socket.AF_INET)
     print('Mux client: admission, 100 streams, 2 MiB both ways, half-close, errors, timeout and standard UDP OK')

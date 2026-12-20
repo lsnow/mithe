@@ -307,7 +307,7 @@ typedef struct {
     volatile sig_atomic_t running;
 } server_context_t;
 
-/* Optional TLS application protocol. The standard executable installs none.
+/* Optional TLS application protocol installed only when explicitly enabled.
  * tls_ready returns true if the driver took ownership or rejected the peer. */
 typedef struct transport_driver {
     void (*connect_stream)(server_context_t *, connection_t *, size_t);

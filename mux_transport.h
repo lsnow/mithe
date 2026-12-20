@@ -4,10 +4,7 @@
 #include "trojan.h"
 #include "mux_stream.h"
 
-#define MUX_ALPN "trojan-mux/1"
-
-/* The event loop owns one optional driver from initialization to cleanup.
- * Public configuration still rejects mux.enabled until protocol activation. */
+/* The event loop owns one optional driver from initialization to cleanup. */
 bool mux_manager_install(server_context_t *ctx);
 void mux_manager_uninstall(server_context_t *ctx);
 

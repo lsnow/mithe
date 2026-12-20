@@ -12,10 +12,10 @@ import time
 from unittest.mock import patch
 
 from control import call
-from loopback import (HOST, certificate, check_half_close, endpoint, fd_count, proxy,
+from loopback import (HOST, certificate, check_half_close, endpoint, fd_count,
                       receive, tunnel, udp_roundtrip, wait_stats)
 from mux_client import OPEN, OK, ERROR, DATA, FIN, RESET, frame, read, reply, request
-from mux_transport import ALPN, DIGEST, eof, listener, settings
+from mux_transport import ALPN, DIGEST, eof, listener, proxy, settings
 
 
 @contextmanager
@@ -328,7 +328,7 @@ def check_pair():
 with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIENT='1', TEST_DNS_LOG=tmp + '/dns'):
     work = Path(tmp)
     cert, key = certificate(work)
-    server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
+    server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])
     check_authentication()
     check_targets()
     check_collisions()

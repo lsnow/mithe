@@ -12,10 +12,14 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from loopback import BINARY, HOST, certificate, fd_count, proxy, receive, tunnel, wait_stats
+from loopback import BINARY, HOST, certificate, fd_count, proxy as standard_proxy, receive, tunnel, wait_stats
 
-ALPN = 'trojan-mux/1'
+ALPN = 'mux/1'
 DIGEST = hashlib.sha224(b'loopback').hexdigest().encode()
+
+
+def proxy(*args, mux=None, **kwargs):
+    return standard_proxy(*args, mux=dict(mux or {}, enabled=True), **kwargs)
 
 
 def settings(version=1, streams=128, window=65536, total=1048576):
@@ -69,7 +73,8 @@ def check_init_rollback():
     with listener() as occupied:
         path.write_text(json.dumps(dict(run_type='client', local_addr=HOST,
                                         local_port=occupied.getsockname()[1], remote_addr=HOST,
-                                        password=['loopback'], control_socket=str(control), dns_workers=2)))
+                                        password=['loopback'], mux=dict(enabled=True),
+                                        control_socket=str(control), dns_workers=2)))
         for fault, message in [({'TEST_DNS_FAIL_WORKER': '2'}, b'DNS worker 2/2'),
                                ({}, b'Failed to create listening socket')]:
             result = subprocess.run([BINARY, '-c', path], env={**os.environ, **fault},
@@ -193,11 +198,6 @@ def check_heartbeat():
 
 
 def check_client():
-    for option in ('verify', 'verify_hostname'):
-        with tempfile.TemporaryFile() as log, listener() as srv, \
-                proxy(work, 'client', {**client_tls, option: False}, srv.getsockname()[1], stderr=log) as (_, proc):
-            wait_log(log, b'physical=0 ready=0')
-            wait_stats(proc, log, dial_started=0)
     for mode in ('alpn', 'version', 'ack', 'timeout', 'dial_timeout', 'untrusted', 'hostname'):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
@@ -238,7 +238,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         cert, key = certificate(work)
-        server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
+        server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])
         client_tls = dict(cert=cert, sni='localhost', alpn=['http/1.1'])
         check_init_rollback()
         check_pair()

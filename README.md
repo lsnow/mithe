@@ -74,9 +74,11 @@ Both modes share a per-process DNS cache between TCP and UDP. Set `dns_cache_siz
 
 For standard Trojan connections, set `preconnect_size` on the client to keep single-use TLS connections ready. Legacy `pool_size` does not enable preconnections or multiplexing.
 
-**Leave `mux` out of production configurations.** The `trojan` executable rejects `mux.enabled: true`. Only the isolated TCP multiplexing build supports sharing TLS connections across streams. UDP uses the standard path.
+**TCP multiplexing is experimental and off by default.** To try it, set `"mux": {"enabled": true}` on both ends and restart the server before the client. The server still accepts standard Trojan connections. UDP stays on the standard path. With mux enabled, client preconnections are used only for UDP.
 
-In the isolated build, the first TCP request starts two physical connections (`mux.min_connections`). The client can grow to four (`mux.max_connections`) by default and retire idle connections above the minimum. To use automatic scaling, omit `mux.connections`; that legacy fixed-size setting cannot be combined with either limit.
+Mux clients require certificate and hostname verification. The private ALPN `mux/1` is negotiated automatically; do not add it to `ssl.alpn` or `ssl.alpn_port_override`. A failed negotiation closes the connection without retrying as standard Trojan.
+
+The first TCP request starts two physical connections (`mux.min_connections`). The client can grow to four (`mux.max_connections`) by default and retire idle connections above the minimum. Omit `mux.connections` for automatic scaling; this legacy fixed-size setting cannot be combined with either limit. Changing `mux.enabled` requires a restart.
 
 ### Check and run
 

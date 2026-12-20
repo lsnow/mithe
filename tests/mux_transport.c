@@ -1,16 +1,7 @@
-/* Link-time fixture only. Never bypass the configuration gate in trojan. */
+/* Link-time transport observation and fault injection only. */
 #include "mux_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
-
-/* Only this fixture opts a validated generation into the real loop lifecycle. */
-int __real_config_load(const char *filename, config_t *cfg);
-int __wrap_config_load(const char *filename, config_t *cfg)
-{
-    int rc = __real_config_load(filename, cfg);
-    if (!rc) cfg->mux.enabled = true;
-    return rc;
-}
 
 int __real_epoll_loop_run(server_context_t *ctx);
 static void (*real_tick)(server_context_t *, int64_t);

@@ -10,9 +10,9 @@ import time
 from unittest.mock import patch
 
 import mux_client as fixture
-from loopback import HOST, fd_count, proxy, receive, tunnel, wait_stats
+from loopback import HOST, fd_count, receive, tunnel, wait_stats
 from mux_client import OPEN, OK, DATA, FIN, RESET, UPDATE, TARGET, accept, client, frame, read, reply, request
-from mux_transport import ALPN, DIGEST, eof, listener, settings, wait_log
+from mux_transport import ALPN, DIGEST, eof, listener, proxy, settings, wait_log
 
 
 def goaway(last):
@@ -309,7 +309,7 @@ def main(tmp):
     global work, cert, server_tls, limits
     work = Path(tmp)
     cert, key = fixture.setup(tmp)
-    server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
+    server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])
     limits = dict(connections=1, keepalive_interval=0)
     check_boundary()
     check_elastic_floor()

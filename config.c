@@ -152,6 +152,7 @@ static int read_ssl(sjson_node *obj, config_t *cfg)
                 if (!len || len > 255 || cfg->ssl.alpn_len + 1 + len > sizeof(cfg->ssl.alpn)) {
                     return invalid("ssl.alpn");
                 }
+                if (!strcmp(item->string_, MUX_ALPN)) return invalid("ssl.alpn (reserved for mux)");
                 cfg->ssl.alpn[cfg->ssl.alpn_len++] = (unsigned char)len;
                 memcpy(cfg->ssl.alpn + cfg->ssl.alpn_len, item->string_, len);
                 cfg->ssl.alpn_len += len;
@@ -167,6 +168,7 @@ static int read_ssl(sjson_node *obj, config_t *cfg)
                     sjson_find_member(node, entry->key) != entry) {
                     return invalid("ssl.alpn_port_override");
                 }
+                if (!strcmp(entry->key, MUX_ALPN)) return invalid("ssl.alpn_port_override (reserved for mux)");
                 strcpy(cfg->ssl.overrides[index].protocol, entry->key);
                 cfg->ssl.overrides[index].port = (uint16_t)entry->number_;
                 cfg->ssl.override_count++;
@@ -242,11 +244,7 @@ static int read_mux(sjson_node *obj, config_t *cfg)
         return invalid("unknown mux option");
     }
     const char *error = mux_config_error(&cfg->mux, cfg->run_type == RUN_SERVER);
-    if (error) return invalid(error);
-    /* Public configuration stays gated for startup, -t and reload. Internal
-     * stream provisioning validates limits independently of this policy. */
-    if (cfg->mux.enabled) return invalid("mux.enabled (multiplexing is not supported in this build)");
-    return 0;
+    return error ? invalid(error) : 0;
 }
 
 static int parse_config(sjson_node *root, config_t *cfg)
@@ -338,6 +336,10 @@ static int parse_config(sjson_node *root, config_t *cfg)
         NUMBER(*cfg, max_udp_sessions, 0, INT_MAX)
         NUMBER(*cfg, pool_size, 1, MAX_POOL_SIZE)
         return invalid("unknown option");
+    }
+    /* Check after parsing both objects, independent of JSON key order. */
+    if (!server && cfg->mux.enabled && (!cfg->ssl.verify || !cfg->ssl.verify_hostname)) {
+        return invalid("mux.enabled requires ssl.verify and ssl.verify_hostname");
     }
     if (server && cfg->tcp.fast_open && !cfg->tcp.fast_open_qlen) {
         return invalid("tcp.fast_open_qlen");

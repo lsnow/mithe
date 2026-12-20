@@ -488,6 +488,7 @@ static bool tls_ready(server_context_t *ctx, connection_t *conn)
     bool selected = length == sizeof(MUX_ALPN) - 1 && !memcmp(alpn, MUX_ALPN, length);
     bool server = conn->type == CONN_TYPE_SERVER;
     if (server && !selected) return false; /* Standard Trojan path, including fallback. */
+    if (!server && !selected) LOG_WARN("Mux requires ALPN " MUX_ALPN "; refusing protocol downgrade");
     if (!selected || conn->config != ctx->config || !ctx->running ||
         (!server && SSL_get_verify_result(conn->ssl) != X509_V_OK)) {
         connection_close(conn, ctx);

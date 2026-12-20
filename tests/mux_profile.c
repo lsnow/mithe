@@ -111,18 +111,10 @@ int __wrap_epoll_wait(int fd, struct epoll_event *events, int limit, int timeout
     return __real_epoll_wait(fd, events, limit, timeout);
 }
 
-int __real_config_load(const char *filename, config_t *cfg);
-int __wrap_config_load(const char *filename, config_t *cfg)
-{
-    int rc = __real_config_load(filename, cfg);
-    if (!rc && getenv("TEST_MUX_CLIENT")) cfg->mux.enabled = true;
-    return rc;
-}
-
 int __real_epoll_loop_run(server_context_t *ctx);
 int __wrap_epoll_loop_run(server_context_t *ctx)
 {
-    if ((ctx->driver != NULL) != (getenv("TEST_MUX_CLIENT") != NULL)) abort();
+    if ((ctx->driver != NULL) != ctx->config->mux.enabled) abort();
     signal(SIGUSR2, request_snapshot);
     return __real_epoll_loop_run(ctx);
 }

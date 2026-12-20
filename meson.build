@@ -77,18 +77,18 @@ endif
 if python.found() and find_program('openssl', required : false).found()
     test('Config, TLS and resource limits', python,
         args : ['-B', files('tests/security.py')[0], trojan_exe])
-    test('Reserved mux configuration and standard traffic isolation', python,
+    test('Mux activation, ALPN and standard traffic isolation', python,
         args : ['-B', files('tests/mux_config.py')[0], trojan_exe])
     executable('test-mux-profile', 'tests/mux_profile.c',
         objects : trojan_exe.extract_all_objects(recursive : true),
         include_directories : inc_dirs, pie : true, c_args : c_args,
-        link_args : link_args + ['-Wl,--wrap=config_load,--wrap=epoll_loop_run,--wrap=epoll_wait,--wrap=malloc,--wrap=calloc,--wrap=free',
+        link_args : link_args + ['-Wl,--wrap=epoll_loop_run,--wrap=epoll_wait,--wrap=malloc,--wrap=calloc,--wrap=free',
                                 '-Wl,--wrap=send,--wrap=recv,--wrap=SSL_read,--wrap=SSL_write,--wrap=mux_frame_encode'],
         dependencies : [openssl_dep, threads_dep], build_by_default : false)
     mux_transport_test = executable('test-mux-transport',
         'tests/mux_transport.c', 'tests/mock_dns.c', objects : trojan_exe.extract_all_objects(recursive : true),
         include_directories : inc_dirs, pie : true, c_args : c_args,
-        link_args : link_args + ['-Wl,--wrap=config_load,--wrap=epoll_loop_run,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join'],
+        link_args : link_args + ['-Wl,--wrap=epoll_loop_run,--wrap=getaddrinfo,--wrap=connect,--wrap=epoll_ctl,--wrap=pthread_create,--wrap=pthread_join'],
         dependencies : [openssl_dep, threads_dep], build_by_default : false)
     test('Mux physical TLS transports, admission and health', python,
         args : ['-B', files('tests/mux_transport.py')[0], mux_transport_test], timeout : 60)

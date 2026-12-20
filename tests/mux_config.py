@@ -1,15 +1,18 @@
-"""Reserved mux configuration must not alter standard TCP, UDP or reloads."""
+"""Exercise public mux configuration and ALPN on the unwrapped executable."""
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 from unittest.mock import patch
 
 from control import call
-from loopback import BINARY, HOST, certificate, proxy, receive, tunnel, udp_roundtrip, wait_stats
+from loopback import BINARY, HOST, certificate, endpoint, proxy, receive, tunnel, udp_roundtrip, wait_stats
+from mux_client import request, reply
+from mux_transport import ALPN, listener, settings
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,9 +45,20 @@ def check_config(work, cert, key):
                                   idle_timeout=0, keepalive_interval=0)), True)
         check(dict(base, mux=dict(max_streams=1024, stream_window=16777216, connection_window=16777216,
                                   idle_timeout=86400, keepalive_interval=3600)), True)
-        for startup in (False, True):
-            error = check(dict(base, mux=dict(enabled=True)), startup=startup)
-            assert b'mux.enabled' in error and b'not supported' in error, error
+        enabled = dict(base, mux=dict(enabled=True))
+        check(enabled, True)
+        for cfg in (base, enabled):
+            check(dict(cfg, ssl=dict(cfg.get('ssl', {}), alpn=['http/1.1', ALPN])))
+        if mode == 'server':
+            check(dict(enabled, ssl=dict(base['ssl'], alpn_port_override={ALPN: 8080})))
+        else:
+            for option in ('verify', 'verify_hostname'):
+                for startup in (False, True):
+                    bad = dict(enabled, ssl={option: False})
+                    if startup:
+                        bad = dict(base, ssl={option: False}, mux=dict(enabled=True))
+                    error = check(bad, startup=startup)
+                    assert b'mux.enabled requires' in error, error
         prefix = json.dumps(base)[:-1]
         check(prefix + ',"mux":{},"mux":{}}')
         check(prefix + ',"mux":{"enabled":false,"enabled":false}}')
@@ -91,6 +105,7 @@ def check_live(work, cert, key):
                 path.write_text(json.dumps(dict(cfg, mux=dict(enabled=True), max_connections=7)))
                 proc.send_signal(signal.SIGHUP)
                 wait_stats(proc, log, reload_failed=1, reloads=0, limit=4096)
+                assert b'mux.enabled change requires restart' in os.pread(log.fileno(), 32768, 0)
                 local.sendall(b'live')
                 assert receive(peer, 4) == b'live'
                 path.write_text(json.dumps(dict(cfg, pool_size=3, mux=dict(enabled=False, max_streams=1))))
@@ -100,11 +115,74 @@ def check_live(work, cert, key):
                 assert receive(local, 4) == b'back'
             for control in (path_client, path_server):
                 assert not any(k.startswith('mux_') for k in call(control, b'performance'))
-            # The reserved stream limit cannot restrict independent standard connections.
+            # Disabled mux limits cannot restrict independent standard connections.
             with tunnel(client, target) as (other, dest):
                 other.sendall(b'next')
                 assert receive(dest, 4) == b'next'
                 udp_roundtrip(client, HOST, socket.AF_INET)
+
+
+def check_enabled(work, cert, key):
+    paths = [work / 'mux-client.sock', work / 'mux-server.sock']
+    with listener() as target, tempfile.TemporaryFile() as cl, tempfile.TemporaryFile() as sl, \
+            proxy(work, 'server', dict(cert=cert, key=key), mux=dict(enabled=True),
+                  control_socket=str(paths[1]), stderr=sl) as (port, sp), \
+            proxy(work, 'client', dict(cert=cert, sni='localhost', alpn=['http/1.1']), port,
+                  control_socket=str(paths[0]), mux=dict(enabled=True, connections=1), stderr=cl) as (client, cp):
+        # No ssl.alpn on the server: the mux callback must still be installed.
+        for path in paths:
+            assert call(path, b'performance')['mux_connections'] == 0
+        with tunnel(client, target) as (a, b), tunnel(client, target) as (c, d):
+            for path in paths:
+                p = call(path, b'performance')
+                assert (p['mux_connections'], p['mux_streams']) == (1, 2), p
+            for mode, proc, log in [('client', cp, cl), ('server', sp, sl)]:
+                config = work / f'{mode}.json'
+                saved = config.read_bytes()
+                config.write_text(json.dumps(dict(json.loads(saved), mux=dict(enabled=False))))
+                proc.send_signal(signal.SIGHUP)
+                wait_stats(proc, log, reload_failed=1, reloads=0)
+                assert b'mux.enabled change requires restart' in os.pread(log.fileno(), 32768, 0)
+                config.write_bytes(saved)
+                proc.send_signal(signal.SIGHUP)
+                wait_stats(proc, log, reload_failed=1, reloads=1)
+            a.sendall(b'first')
+            d.sendall(b'second')
+            assert receive(b, 5) == b'first' and receive(c, 6) == b'second'
+            with tunnel(client, target) as (new, dest):
+                new.sendall(b'new')
+                assert receive(dest, 3) == b'new'
+                assert call(paths[0], b'performance')['mux_connections'] == 2
+        udp_roundtrip(client, HOST, socket.AF_INET)
+        wait_stats(cp, cl, tls_ok=3, active=0)
+
+
+def check_negotiation(work, cert, key):
+    tls = dict(cert=cert, key=key, alpn=['http/1.1'])
+    with proxy(work, 'server', tls, mux=dict(enabled=True)) as (port, _):
+        context = ssl.create_default_context(cafile=cert)
+        for offer, selected in [([ALPN], ALPN), ([ALPN, 'http/1.1'], 'http/1.1'), (['http/1.1'], 'http/1.1')]:
+            context.set_alpn_protocols(offer)
+            with socket.create_connection((HOST, port), timeout=3) as sock, \
+                    context.wrap_socket(sock, server_hostname='localhost') as peer:
+                assert peer.selected_alpn_protocol() == selected
+                if selected == ALPN:
+                    assert receive(peer, 11) == settings()
+
+
+def check_no_downgrade(work, cert, key, enabled):
+    # Neither a missing ALPN nor a credential rejection may trigger a plain retry.
+    with listener() as target, listener() as backend, tempfile.TemporaryFile() as cl, tempfile.TemporaryFile() as sl, \
+            proxy(work, 'server', dict(cert=cert, key=key), backend.getsockname()[1], stderr=sl,
+                  passwords=['different'] if enabled else None, mux=dict(enabled=enabled)) as (port, sp), \
+            proxy(work, 'client', dict(cert=cert, sni='localhost'), port, stderr=cl,
+                  mux=dict(enabled=True, connections=1)) as (client, cp):
+        with request(client, endpoint(HOST, target.getsockname()[1])) as local:
+            reply(local, 1)
+        wait_stats(cp, cl, active=0, dial_started=1)
+        wait_stats(sp, sl, active=0, dial_started=0, fallbacks=0, tls_ok=1)
+        if not enabled:
+            assert b'refusing protocol downgrade' in os.pread(cl.fileno(), 32768, 0)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -112,3 +190,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cert, key = certificate(work)
     check_config(work, cert, key)
     check_live(work, cert, key)
+    check_enabled(work, cert, key)
+    check_negotiation(work, cert, key)
+    for enabled in (False, True):
+        check_no_downgrade(work, cert, key, enabled)

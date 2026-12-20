@@ -11,10 +11,10 @@ import tempfile
 from unittest.mock import patch
 
 import mux_client as fixture
-from loopback import HOST, proxy, receive, tunnel, wait_stats
+from loopback import HOST, receive, tunnel, wait_stats
 from mux_client import (OPEN, OK, DATA, FIN, RESET, UPDATE, TARGET, accept, client, frame,
                         read, reply, request, update)
-from mux_transport import ALPN, DIGEST, eof, listener, settings
+from mux_transport import ALPN, DIGEST, eof, listener, proxy, settings
 
 WINDOW = 16384
 
@@ -420,7 +420,7 @@ def check_budget():
 with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIENT='1'):
     work = Path(tmp)
     cert, key = fixture.setup(tmp)
-    server_tls = dict(cert=cert, key=key, alpn=[ALPN, 'http/1.1'])
+    server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])
     check_gates()
     check_quantum()
     check_rotation()
