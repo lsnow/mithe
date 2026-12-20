@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import tempfile
 
+from deployment import check_deployment
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = os.environ.get('WITH_WEB') == '1'
 
@@ -33,6 +35,7 @@ def check(root, prefix, systemd):
     for mode in ['client', 'server']:
         path = f'{mode}.json.example'
         assert (examples / path).read_bytes() == (ROOT / path).read_bytes()
+    check_deployment(binary, examples)
     assert unit.exists() == systemd
     assert not users.exists()
     if systemd:

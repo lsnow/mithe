@@ -2,6 +2,10 @@
 
 A [Trojan](https://trojan-gfw.github.io/trojan/protocol) client and server for Linux, written in C. The client provides a local SOCKS5 proxy for TCP and UDP. The server accepts Trojan connections over TLS and forwards non-Trojan requests to a fallback service.
 
+## Build and install
+
+On Linux, install a C99 compiler, Make and OpenSSL development files. The optional WebUI also needs Python 3, pkg-config and libmicrohttpd development files. Run `make` and `sudo make install` for the default `/usr/local` prefix. To omit the WebUI, pass `WITH_WEB=0` to both commands. Installation provides examples in `/usr/local/share/trojan/examples/`; it does not create live configurations or start services.
+
 ## Configuration
 
 Start with the minimal JSON examples below or see [client.json.example](client.json.example) and [server.json.example](server.json.example) for more options. Replace the sample password with the same strong, unique password on both ends. Keep configuration files private (`chmod 600`).
@@ -74,11 +78,15 @@ Both modes share a per-process DNS cache between TCP and UDP. Set `dns_cache_siz
 
 For standard Trojan connections, set `preconnect_size` on the client to keep single-use TLS connections ready. Legacy `pool_size` does not enable preconnections or multiplexing.
 
-**TCP multiplexing is experimental and off by default.** To try it, set `"mux": {"enabled": true}` on both ends and restart the server before the client. The server still accepts standard Trojan connections. UDP stays on the standard path. With mux enabled, client preconnections are used only for UDP.
+**Mux is a non-standard TCP extension, off by default.** Use it only with compatible peers. It can reduce handshake and memory costs for many connections, but may lower bulk throughput. Losing a physical connection breaks its streams; application data is not replayed.
 
-Mux clients require certificate and hostname verification. The private ALPN `mux/1` is negotiated automatically; do not add it to `ssl.alpn` or `ssl.alpn_port_override`. A failed negotiation closes the connection without retrying as standard Trojan.
+1. Set `mux.enabled` to `true` in the server example, validate and restart the server. Verify a standard client still works on the same port.
+2. Enable Mux on the client, validate and restart it. Keep certificate and hostname verification enabled. The client negotiates `mux/1` automatically; never add it to `ssl.alpn` or `ssl.alpn_port_override`. Negotiation or authentication failure does not trigger a standard TCP retry.
+3. Send TCP traffic and check `mux_connections` and `mux_streams_opened` with `trojan-ctl performance`. UDP remains standard and is the only traffic using preconnections on a Mux client.
 
-The first TCP request starts two physical connections (`mux.min_connections`). The client can grow to four (`mux.max_connections`) by default and retire idle connections above the minimum. Omit `mux.connections` for automatic scaling; this legacy fixed-size setting cannot be combined with either limit. Changing `mux.enabled` requires a restart.
+To roll back, disable Mux and restart clients **before** disabling it on the server. Changing `mux.enabled` requires a restart, not a reload.
+
+The first TCP request starts the client pool (default `min_connections: 2`, `max_connections: 4`, up to 128 streams per transport). The client retires surplus idle connections. The server example sets `mux.idle_timeout` to `0` so it does not close the client's retained connections; heartbeats remain enabled. Do not combine the legacy fixed `mux.connections` setting with either pool limit.
 
 ### Check and run
 
@@ -92,6 +100,18 @@ Run the commands for your role. The `-t` option checks the configuration and loc
 ./trojan -t -c server.json && ./trojan -c server.json
 ```
 
-For CLI monitoring, set `control_socket` to an absolute path in a private directory. Use `trojan-ctl -s /path/to/control.sock resources --watch` or replace `resources` with `performance`. Add `--json` for raw values (`_bp` = 0.01%, `accepts_milli_s` = 0.001 connections/s). Rates cover the time since the previous sample, initially since startup. Latencies are cumulative for successful operations. `dial_avg_us` includes DNS, TCP retries and client TLS. `dns_cache_hit_bp` counts both positive and negative hits per cache check, excluding numeric addresses and disabled caches.
+### systemd and monitoring
+
+With the systemd template installed, put the edited configuration in `/etc/trojan-c/server.json` or `/etc/trojan-c/client.json` (mode `0600`). Keep TLS files outside home directories. The system unit runs as root by default. For a new server, run:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now trojan-c@server.service
+sudo systemctl status trojan-c@server.service
+```
+
+Replace `server` with `client` for client mode. Use `sudo systemctl reload trojan-c@server` after certificate renewal and `sudo systemctl restart trojan-c@server` for Mux activation or rollback.
+
+For CLI monitoring, set `control_socket` to an absolute path in a private directory, e.g. `/run/trojan-c-server/control.sock` for the server unit. Use `trojan-ctl -s /path/to/control.sock resources --watch` or replace `resources` with `performance`. Add `--json` for raw values (`_bp` = 0.01%, `accepts_milli_s` = 0.001 connections/s). Rates cover the time since the previous sample, initially since startup. Latencies are cumulative for successful operations. `dial_avg_us` includes DNS, TCP retries and client TLS. `dns_cache_hit_bp` counts both positive and negative hits per cache check, excluding numeric addresses and disabled caches.
 
 If `trojan-web` is installed alongside `trojan`, add `--web` to the start command to open the local dashboard. It is read-only unless you also pass `--allow-reload`.
