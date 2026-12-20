@@ -5,7 +5,8 @@ from pathlib import Path
 import socket
 import tempfile
 
-from loopback import HOST, associate, certificate, endpoint, proxy, receive, wait_stats
+from control import call
+from loopback import HOST, associate, certificate, endpoint, proxy, receive, tunnel, wait_stats
 
 
 def check_tcp(port, target):
@@ -42,6 +43,8 @@ def check_udp(port):
 
 def run(directory, local, reference):
     cert, key = certificate(directory)
+    server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])
+    client_tls = dict(cert=cert, verify=True, verify_hostname=True, sni='localhost', alpn=['http/1.1'])
     with socket.socket() as target, socket.socket() as fallback:
         target.bind((HOST, 0))
         target.listen()
@@ -50,8 +53,6 @@ def run(directory, local, reference):
         fallback.listen()
         for name, client_bin, server_bin in [('C client -> reference server', local, reference),
                                              ('reference client -> C server', reference, local)]:
-            server_tls = dict(cert=cert, key=key, alpn=['http/1.1'])
-            client_tls = dict(cert=cert, verify=True, verify_hostname=True, sni='localhost', alpn=['http/1.1'])
             with proxy(directory, 'server', server_tls, fallback.getsockname()[1],
                        binary=server_bin, probe_tls=True) as (server, _):
                 with proxy(directory, 'client', client_tls, server, binary=client_bin) as (port, _):
@@ -67,6 +68,29 @@ def run(directory, local, reference):
                         check_udp(port)
                         wait_stats(proc, log, preconnect_hits=2, preconnect_misses=0)
                         print(f'{name}: preconnected TCP and UDP OK', flush=True)
+
+        # The original client never sees mux configuration or the private ALPN.
+        # Hold a real mux stream open across both reference-client transfers.
+        control = directory / 'server.sock'
+        mux_dir = directory / 'mux-client'
+        mux_dir.mkdir()
+        with tempfile.TemporaryFile() as log, \
+                proxy(directory, 'server', server_tls, fallback.getsockname()[1], binary=local,
+                      mux=dict(enabled=True), control_socket=str(control), stderr=log) as (server, proc), \
+                proxy(mux_dir, 'client', client_tls, server, binary=local,
+                      mux=dict(enabled=True, connections=1)) as (mux_port, _), \
+                tunnel(mux_port, target) as (source, dest), \
+                proxy(directory, 'client', client_tls, server, binary=reference) as (port, _):
+            source.sendall(b'one')
+            assert receive(dest, 3) == b'one'
+            check_tcp(port, target)
+            check_udp(port)
+            dest.sendall(b'two')
+            assert receive(source, 3) == b'two'
+            wait_stats(proc, log, fallbacks=0)
+            metrics = call(control, b'performance')
+            assert metrics['mux_streams'] == metrics['mux_connections'] == metrics['mux_streams_opened'] == 1, metrics
+            print('reference TCP and UDP alongside active mux on C server OK', flush=True)
 
 
 if __name__ == '__main__':
