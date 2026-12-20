@@ -186,6 +186,7 @@ def check_monitor(work):
             assert r['peak_rss_kib'] >= max(first['peak_rss_kib'], r['rss_kib'])
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    check(Path(tmp))
-    check_monitor(Path(tmp))
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(tmp))
+        check_monitor(Path(tmp))

@@ -1,6 +1,6 @@
 # TCP multiplexing: design and boundaries
 
-**23.8.8 compares the original and optimized isolated builds with standard TCP and preconnect.**
+**23.9 exposes five mux lifecycle metrics in the isolated build.**
 See the [cross-build results](mux-compare.md) for throughput, latency and resource trade-offs,
 and [profiling](mux-profile.md) for individual changes and hotspot measurements.
 
@@ -9,6 +9,28 @@ executable installs no transport driver and does not link the mux codec,
 stream index or TLS transport. Only `test-mux-transport` and the optional
 `test-mux-profile` install the driver via link-time fixtures. Tests exercise both C peers as well as scripted
 TLS peers. This is a private extension, not standard Trojan multiplexing.
+
+## Monitoring (23.9)
+
+With a control socket configured, use `trojan-ctl -s PATH performance` (also
+`--json` or `--watch`). The same optional fields reach `/api/performance` and
+the WebUI's collapsed advanced statistics. Standard processes omit the fields
+and the panel. An idle mux driver reports zeros before the first connection.
+
+| Field | Meaning on the reporting peer |
+| --- | --- |
+| `mux_connections` | Authenticated physical connections, including draining ones until detach |
+| `mux_streams` | Confirmed logical TCP streams still attached, including half-closed streams |
+| `mux_streams_peak` | Maximum simultaneous confirmed streams |
+| `mux_streams_opened` | Successful opens since startup |
+| `mux_streams_failed` | Opens refused, cancelled or lost before confirmation since startup |
+
+Each peer counts locally: the server confirms on a completed OPEN_OK write,
+the client on processing OPEN_OK. Totals can differ, e.g. when admission fails
+before sending OPEN. A reset after confirmation does not count as an open
+failure. These gauges and counters span configuration reloads. They are
+updated on lifecycle transitions, without scanning streams or sampling DATA.
+`tcp_active` already includes confirmed mux streams; do not add them again.
 
 ## Existing paths
 

@@ -138,6 +138,11 @@ int monitor_report(server_context_t *ctx, bool resource_view, char *out, size_t 
     const metric_t fields[] = {
         {"pid", getpid()}, {"sample_ms", m->sampled_us / 1000}, {"window_ms", m->window_us / 1000},
         {"tcp_active", m->tcp_active}, {"udp_active", ctx->udp_sessions},
+        {ctx->driver ? "mux_connections" : NULL, m->mux_connections},
+        {ctx->driver ? "mux_streams" : NULL, m->mux_streams},
+        {ctx->driver ? "mux_streams_peak" : NULL, m->mux_streams_peak},
+        {ctx->driver ? "mux_streams_opened" : NULL, m->mux_streams_opened},
+        {ctx->driver ? "mux_streams_failed" : NULL, m->mux_streams_failed},
         {"tcp_up_bytes_s", m->up_bps}, {"tcp_down_bytes_s", m->down_bps},
         {"accepts_milli_s", m->accepts_milli_s},
         TIMING("dns", m->dns), TIMING("dns_queue", m->dns_queue),

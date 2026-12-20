@@ -106,6 +106,8 @@ static void detach(server_context_t *ctx, connection_t *conn)
              (slot->recover && t->phase == DIALING && !conn->tls_started_us));
         backoff(slot);
     }
+    /* Authenticated transports stay counted through graceful draining. */
+    if (t->phase >= READY) ctx->monitor.mux_connections--;
     mux_endpoint_clear(ctx, &t->pool);
     conn->transport = NULL;
     LIST_REMOVE(t, link);
@@ -188,6 +190,7 @@ static bool ready(server_context_t *ctx, mux_transport_t *t, int64_t now)
         *t->slot = (slot_t){ .active = t };
     }
     t->phase = READY;
+    ctx->monitor.mux_connections++;
     t->idle_since = t->pool.count ? 0 : now;
     t->probe_at = now + t->limits.keepalive_interval * 1000;
     LOG_INFO("Mux transport ready (streams=%d)", t->limits.max_streams);
@@ -273,6 +276,7 @@ static bool accept_stream(server_context_t *ctx, mux_transport_t *t, const mux_f
         }
         mux_stream_reject(t->streams, id);
     }
+    ctx->monitor.mux_streams_failed++;
     mux_frame_t reject = {MUX_OPEN_ERROR, id, &code, 1};
     t->pending = mux_frame_encode(t->record, sizeof(t->record), &reject);
     t->write_deadline = now + 10000;

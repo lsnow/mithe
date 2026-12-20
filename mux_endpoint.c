@@ -69,6 +69,18 @@ static void failure(server_context_t *ctx, connection_t *local, uint8_t code)
     connection_close(local, ctx);
 }
 
+static void confirmed(server_context_t *ctx, endpoint_t *ep)
+{
+    monitor_t *m = &ctx->monitor;
+    ep->confirmed = true;
+    ep->credit = mux_credit_new(ep->pool->stream_window, 0);
+    mux_endpoint_schedule(ep);
+    m->tcp_active++;
+    m->mux_streams_opened++;
+    m->mux_streams++;
+    if (m->mux_streams > m->mux_streams_peak) m->mux_streams_peak = m->mux_streams;
+}
+
 /* Keep a bounded tombstone until RESET or OPEN_ERROR has a pinned wire image.
  * No queued output borrows endpoint memory, even on a partial SSL write. */
 static void finish(server_context_t *ctx, endpoint_t *ep, uint8_t code, bool reset)
@@ -82,7 +94,13 @@ static void finish(server_context_t *ctx, endpoint_t *ep, uint8_t code, bool res
         /* Discarded RX bytes no longer occupy the connection window. Never
          * refund TX here: the peer must account for crossed DATA/RESET. */
         pool->credit.returned += mux_credit_buffered(&ep->credit);
-        if (ep->confirmed) ctx->monitor.tcp_active--;
+        /* Only local detachment counts, never subsequent tombstone cleanup. */
+        if (ep->confirmed) {
+            ctx->monitor.tcp_active--;
+            ctx->monitor.mux_streams--;
+        } else {
+            ctx->monitor.mux_streams_failed++;
+        }
         if (pool->targets) {
             (*pool->targets)--;
             connection_close(local, ctx);
@@ -142,6 +160,7 @@ void mux_client_bind(server_context_t *ctx, mux_endpoints_t *client, connection_
 {
     endpoint_t *ep = client ? calloc(1, sizeof(*ep)) : NULL;
     if (!ep) {
+        ctx->monitor.mux_streams_failed++;
         failure(ctx, local, 1);
         return;
     }
@@ -304,10 +323,7 @@ bool mux_endpoint_receive(server_context_t *ctx, mux_endpoints_t *pool, const mu
         in->write_pos = length;
         ep->request = length; /* Offset of the first unsent early byte. */
         cancel_deadline(ep);
-        ep->confirmed = true;
-        ep->credit = mux_credit_new(pool->stream_window, 0);
-        mux_endpoint_schedule(ep);
-        ctx->monitor.tcp_active++;
+        confirmed(ctx, ep);
     } else if (frame->type == MUX_WINDOW_UPDATE) {
         if (!mux_credit_update(&ep->credit, delta)) goto error;
         mux_endpoint_schedule(ep);
@@ -539,10 +555,7 @@ static void written(server_context_t *ctx, mux_endpoints_t *pool, const mux_writ
             finish(ctx, ep, 0, true);
             return;
         }
-        ep->confirmed = true;
-        ep->credit = mux_credit_new(pool->stream_window, 0);
-        mux_endpoint_schedule(ep);
-        ctx->monitor.tcp_active++;
+        confirmed(ctx, ep);
     } else if (frame->type == MUX_FIN) {
         committed(ctx, ep, MUX_TX, now);
     } else if (frame->type == MUX_DATA) {

@@ -57,6 +57,7 @@ void mux_server_failed(server_context_t *ctx, connection_t *target)
     mux_endpoints_t *pool = ep->pool;
     target->endpoint = NULL;
     ep->local = NULL;
+    ctx->monitor.mux_streams_failed++;
     (*pool->targets)--;
     if (target->dial_deadline_ms && monotonic_ms() >= target->dial_deadline_ms) ep->error = 6;
     else ep->error = target->state == CONN_STATE_RESOLVING ? 4 : 1;

@@ -244,6 +244,7 @@ typedef struct {
     uint64_t dial_started, dial_active;
     uint64_t dns_lookups, dns_cache_checks, dns_queued_total;
     uint64_t connect_attempts, connect_timeouts, tcp_active;
+    uint64_t mux_connections, mux_streams, mux_streams_peak, mux_streams_opened, mux_streams_failed;
     uint64_t sampled_us, window_us, cpu_us, accepted, up, down;
     uint64_t cpu_bp, accepts_milli_s, up_bps, down_bps;
     uint64_t resources_us, rss_kib, peak_rss_kib, virtual_kib, threads, fds, fd_limit, active;

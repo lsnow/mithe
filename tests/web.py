@@ -99,6 +99,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert request(route)['data']['pid'] == proc.pid
         assert request('/api/resources')['data']['threads'] >= 1
         perf = request('/api/performance')['data']
+        assert not any(key.startswith('mux_') for key in perf)
         assert {'connect_samples', 'dial_samples', 'dial_timeouts', 'dns_cache_checks', 'dns_queue_samples',
                 'dns_negative_hits', 'connect_ipv6', 'connect_parallel', 'connect_cancelled'} <= perf.keys()
         assert not {'dns_cache_hit_bp', 'dial_timeout_bp', 'dial_avg_us'} & perf.keys()

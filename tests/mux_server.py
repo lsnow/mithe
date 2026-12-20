@@ -11,6 +11,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
+from control import call
 from loopback import (HOST, certificate, check_half_close, endpoint, fd_count, proxy,
                       receive, tunnel, udp_roundtrip, wait_stats)
 from mux_client import OPEN, OK, ERROR, DATA, FIN, RESET, frame, read, reply, request
@@ -149,8 +150,22 @@ def check_dns_cancel():
             eof(dest)
 
 
+def check_metrics(path, connections, streams, peak, opened, failed):
+    expected = dict(mux_connections=connections, mux_streams=streams, mux_streams_peak=peak,
+                    mux_streams_opened=opened, mux_streams_failed=failed)
+    deadline = time.monotonic() + 3
+    while True:
+        values = call(path, b'performance')
+        actual = {k: v for k, v in values.items() if k.startswith('mux_')}
+        if actual == expected:
+            return
+        assert time.monotonic() < deadline, (expected, actual)
+        time.sleep(.02)
+
+
 def check_limits():
-    with server(max_connections=2) as (port, proc, log), listener() as target, \
+    path = work / 'limits.sock'
+    with server(max_connections=2, control_socket=str(path)) as (port, proc, log), listener() as target, \
             transport(port, 1) as a, transport(port, 3) as b:
         a.sendall(opening(1, target))
         with accept(target, a, 1) as first:
@@ -161,6 +176,7 @@ def check_limits():
                 b.sendall(opening(2, target))
                 assert read(b) == (ERROR, 2, b'\x01')
                 wait_stats(proc, log, dial_started=2)
+                check_metrics(path, 2, 2, 2, 2, 2)
                 a.sendall(opening(2, target))  # A refused ID cannot be replayed.
                 eof(a)
                 eof(first)
@@ -171,6 +187,28 @@ def check_limits():
                     b.close()
                     eof(second)
                     eof(third)
+                    check_metrics(path, 0, 0, 2, 3, 2)
+
+
+def check_monitor():
+    spath, cpath = work / 'server.sock', work / 'client.sock'
+    with server(control_socket=str(spath)) as (port, _, _), listener() as target, \
+            proxy(work, 'client', dict(cert=cert, sni='localhost', alpn=['http/1.1']), port,
+                  control_socket=str(cpath), mux=dict(connections=1)) as (client, _):
+        for path in (cpath, spath):
+            check_metrics(path, 0, 0, 0, 0, 0)
+        with tunnel(client, target), tunnel(client, target):
+            for path in (cpath, spath):
+                check_metrics(path, 1, 2, 2, 2, 0)
+            # A failed target dial leaves an OPEN_ERROR tombstone, not a second failure.
+            with socket.socket() as refused:
+                refused.bind((HOST, 0))
+                with request(client, endpoint(HOST, refused.getsockname()[1])) as local:
+                    reply(local, 1)
+            for path in (cpath, spath):
+                check_metrics(path, 1, 2, 2, 2, 1)
+        for path in (cpath, spath):
+            check_metrics(path, 1, 0, 2, 2, 1)
 
 
 def check_deadlines():
@@ -260,6 +298,7 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TEST_MUX_CLIEN
     check_collisions()
     check_dns_cancel()
     check_limits()
+    check_monitor()
     check_deadlines()
     check_idle()
     check_pair()

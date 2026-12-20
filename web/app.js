@@ -128,6 +128,12 @@ function monitoring(r, p, mode) {
     fail:percent(p.connect_failure_bp),timeout:percent(p.connect_timeout_bp),tlsFail:percent(p.tls_failure_bp),pool:percent(p.preconnect_hit_bp)
   });
   el('performance').title = '耗时按成功操作累计，DNS 含排队、不含缓存；建连计入重试，TCP 超时按单次尝试计算。无样本显示 —。';
+  el('muxPanel').hidden = p.mux_connections == null;
+  if (!el('muxPanel').hidden) {
+    metrics(el('mux'), Object.entries({mux_connections:'物理连接',mux_streams:'当前逻辑流',
+      mux_streams_peak:'逻辑流峰值',mux_streams_opened:'累计建流成功',mux_streams_failed:'累计建流失败'}), p);
+    el('mux').title = '物理连接含排空中的已认证连接。逻辑流确认后计入，建流失败含确认前取消。';
+  }
   metrics(el('dnsCache'), Object.entries({size:'条目 / 容量',hit:'命中率',dns_hits:'正向命中',dns_negative_hits:'否定命中',
     dns_evictions:'容量淘汰',dns_expired:'过期回收',dns_merged:'合并请求',merge:'合并占比'}), {
     ...p, size:`${p.dns_cached ?? '—'} / ${p.dns_cache_size ?? '—'}`,
@@ -201,7 +207,7 @@ function disconnect() {
   el('advanced').open = el('allMetrics').open = false;
   el('warning').textContent = el('result').textContent = el('error').textContent = '';
   el('dashboard').hidden = true;
-  for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates','usage','resources','performance','dnsCache','dnsQueue','dial','scale']) el(id).replaceChildren();
+  for (const id of ['summary','groups','negotiated','policy','raw','title','meta','rates','usage','resources','performance','mux','dnsCache','dnsQueue','dial','scale']) el(id).replaceChildren();
   el('suites').querySelector('dl').replaceChildren();
   for (const id of ['up','down','cpu','rss']) el(id).removeAttribute('points');
   el('login').hidden = false;
