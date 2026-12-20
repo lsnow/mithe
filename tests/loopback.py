@@ -375,11 +375,11 @@ def check_udp_dns(client):
         assert not select.select([target], [], [], 1.2)[0]
 
 
-def certificate(directory):
+def certificate(directory, days=1):
     cert, key = str(directory / 'cert.pem'), str(directory / 'key.pem')
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
                     '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
-                    '-days', '1', '-keyout', key, '-out', cert], check=True,
+                    '-days', str(days), '-keyout', key, '-out', cert], check=True,
                    stderr=subprocess.DEVNULL)
     return cert, key
 

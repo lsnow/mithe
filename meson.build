@@ -81,6 +81,8 @@ if python.found() and find_program('openssl', required : false).found()
         args : ['-B', files('tests/mux_config.py')[0], trojan_exe])
     test('Standard TCP, UDP and mux on one listener', python,
         args : ['-B', files('tests/mux_coexist.py')[0], trojan_exe], timeout : 60)
+    test('Mux outages, sibling isolation and heartbeat recovery', python,
+        args : ['-B', files('tests/mux_outage.py')[0], trojan_exe], timeout : 60)
     executable('test-mux-profile', 'tests/mux_profile.c',
         objects : trojan_exe.extract_all_objects(recursive : true),
         include_directories : inc_dirs, pie : true, c_args : c_args,

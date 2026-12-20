@@ -1,4 +1,4 @@
-"""Bounded loopback delay for profiling; not a TCP congestion simulator."""
+"""Bounded loopback delay and test-only transport cuts, not a congestion simulator."""
 import asyncio
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -46,7 +46,7 @@ async def together(*coroutines):
 
 
 @contextmanager
-def delayed(port, milliseconds):
+def delayed(port, milliseconds, on_connect=None):
     ready = Future()
 
     async def accept(reader, writer):
@@ -55,6 +55,16 @@ def delayed(port, milliseconds):
             remote, upstream = await asyncio.open_connection(HOST, port)
             for out in (writer, upstream):
                 out.get_extra_info('socket').setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if on_connect is not None:
+                # Hand the test a thread-safe cut for just this TCP pair. Do
+                # not parse TLS or depend on the client's slot ordering.
+                loop = asyncio.get_running_loop()
+
+                def cut():
+                    loop.call_soon_threadsafe(writer.transport.abort)
+                    loop.call_soon_threadsafe(upstream.transport.abort)
+
+                on_connect(cut)
             delay = milliseconds / 1000
             await together(forward(reader, upstream, delay), forward(remote, writer, delay))
         except OSError:
